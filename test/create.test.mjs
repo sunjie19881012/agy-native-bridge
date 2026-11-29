@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DesktopCodex } from '../src/adapters/desktop-codex.mjs';
+import { DshAdapter } from '../src/adapters/dsh.mjs';
 import { RemoteCodex } from '../src/adapters/remote-codex.mjs';
 import { createToolInvoker } from '../src/mcp/server.mjs';
 import { BridgeError } from '../src/shared/errors.mjs';
 
 const reminder = '请在原窗口核对新会话的模型、思考强度与审批策略。';
 
-function desktopFixture(target, projects, { promptRequired = false, result = { threadId: 'new-fixture' } } = {}) {
+function desktopFixture(target, projects, {
+  promptRequired = false, result = { threadId: 'new-fixture' }, supportsInput
+} = {}) {
   const calls = [];
   let closed = 0;
   const adapter = new DesktopCodex({ target, workspaces: {}, connect: async () => ({
+    supportsInput,
     requiresInput(name, property) {
       assert.deepEqual([name, property], ['create_thread', 'prompt']);
       return promptRequired;
@@ -18,6 +22,11 @@ function desktopFixture(target, projects, { promptRequired = false, result = { t
     async call(name, args) {
       calls.push([name, args]);
       if (name === 'list_projects') return { projects };
+      if (name === 'read_thread') return {
+        thread: { id: args.threadId, cwd: projects[0].path, status: 'idle' },
+        page: { order: 'newest_first' }, turns: []
+      };
+      if (name === 'send_message_to_thread') return { threadId: args.threadId };
       if (result instanceof Error) throw result;
       return result;
     },
@@ -25,6 +34,57 @@ function desktopFixture(target, projects, { promptRequired = false, result = { t
   }) });
   return { adapter, calls, closed: () => closed };
 }
+
+test('桌面项目发现只返回有效的本地 Codex 项目，101 桌面路由复用相同清单', async () => {
+  const target = '101-codex';
+  const f = desktopFixture(target, [
+    { hostId: 'local', kind: 'codex', path: '/mock/project', projectId: 'local-project', name: 'Fixture' },
+    { path: '/mock/default', projectId: 'default-project' },
+    { hostId: 'elsewhere', path: '/mock/remote', projectId: 'remote-project' },
+    { kind: 'dsh', path: '/mock/dsh', projectId: 'dsh-project' },
+    { path: 'relative', projectId: 'invalid-project' }, null
+  ]);
+  const remote = new RemoteCodex({ remote: { transport: 'desktop-pipe' }, workspaces: {} });
+  remote.desktop = f.adapter;
+  assert.deepEqual(await remote.projects(), [
+    { path: '/mock/project', projectId: 'local-project', label: 'Fixture' },
+    { path: '/mock/default', projectId: 'default-project', label: 'default' }
+  ]);
+  assert.deepEqual(f.calls, [['list_projects', {}]]);
+});
+
+test('桌面创建和发送仅传递原生 schema 支持的显式覆盖，旧 schema 保持原参数', async () => {
+  const target = '101-codex';
+  const workspacePath = '/mock/project';
+  const projects = [{ path: workspacePath, projectId: 'local-project' }];
+  for (const supportsInput of [undefined, (tool, name) => tool === 'create_thread' ? name === 'thinking' : name === 'model']) {
+    const f = desktopFixture(target, projects, { supportsInput });
+    const remote = new RemoteCodex({ remote: { transport: 'desktop-pipe' }, workspaces: {} });
+    remote.desktop = f.adapter;
+    const choices = { thinking: 'high', model: 'fixture-model' };
+    assert.equal((await remote.create({ workspacePath, title: 'Fixture', prompt: 'first', ...choices })).result, 'created');
+    assert.equal((await remote.send({
+      expectedWorkspace: workspacePath, sessionId: 'fixture-session', mode: 'queue', operationId: 'fixture-op', prompt: 'next', ...choices
+    })).result, 'accepted');
+    const nativeCreate = f.calls.find(([name]) => name === 'create_thread')[1];
+    const nativeSend = f.calls.find(([name]) => name === 'send_message_to_thread')[1];
+    assert.deepEqual(nativeCreate, { title: 'Fixture', prompt: 'first', ...(supportsInput && { thinking: 'high' }),
+      target: { type: 'project', projectId: 'local-project', environment: { type: 'local' } } });
+    assert.deepEqual(nativeSend, { threadId: 'fixture-session', hostId: 'local', prompt: '[AGY_BRIDGE_OP:fixture-op]\nnext',
+      ...(supportsInput && { model: 'fixture-model' }) });
+  }
+});
+
+test('DSH 项目从只读目录提取并按目标端工作区规则去重', async () => {
+  const adapter = new DshAdapter('win-dsh', { dsh: { 'win-dsh': {} }, workspaces: {} });
+  adapter.directory = async () => [
+    { workspacePath: 'C:\\Fixture\\Project' }, { workspacePath: 'c:/fixture/project/' },
+    { workspacePath: 'C:\\Fixture\\Second' }, { workspacePath: 'relative' }
+  ];
+  assert.deepEqual(await adapter.projects(), [
+    { path: 'C:\\Fixture\\Project', label: 'Project' }, { path: 'C:\\Fixture\\Second', label: 'Second' }
+  ]);
+});
 
 test('Windows 与 101 默认桌面各自匹配唯一的本地项目，只传原生创建需要的字段', async () => {
   const paths = { 'win-codex': ['C:\\Mock\\Project', 'c:/mock/project/'], '101-codex': ['/mock/project', '/mock/project/'] };

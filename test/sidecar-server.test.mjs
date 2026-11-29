@@ -38,7 +38,9 @@ function endpointRequest(app, method, route, value, headers = {}) {
   });
 }
 
-async function fixture(t, saved = {}, configuredDsh, { env = {}, sendMessage, readPage, sidecar, lookupTitle } = {}) {
+async function fixture(t, saved = {}, configuredDsh, {
+  env = {}, sendMessage, readPage, sidecar, lookupTitle, readDshUsage = async () => null, adapterMethods = {}
+} = {}) {
   const initialAt = 1_761_000_000_000;
   let now = initialAt;
   let latest = { id: lastTurn, status: 'inProgress' };
@@ -68,15 +70,15 @@ async function fixture(t, saved = {}, configuredDsh, { env = {}, sendMessage, re
   const app = await startSidecar({
     port: process.platform === 'win32' ? 41112 : 0, uiToken, clock: () => now, env,
     config: { workspaces: { [target]: { fixed: '/fixture' } }, sidecar },
-    lookupTitle,
+    lookupTitle, readDshUsage,
     async sendMessage(...args) { wakes.push(args); await sendMessage?.(...args); },
     adapters: { [target]: { heartbeat: heartbeat(target), read: async (...args) => {
       reads.push(args);
       return readPage ? readPage(latest.id) : {
         messages: [{ text: 'safe answer', role: 'assistant', turnId: latest.id }], pageTruncated: false
       };
-    } }, 'win-codex': { heartbeat: heartbeat('win-codex') },
-    ...(configuredDsh && { [configuredDsh]: { heartbeat: heartbeat(configuredDsh) } }) },
+    }, ...adapterMethods[target] }, 'win-codex': { heartbeat: heartbeat('win-codex'), ...adapterMethods['win-codex'] },
+    ...(configuredDsh && { [configuredDsh]: { heartbeat: heartbeat(configuredDsh), ...adapterMethods[configuredDsh] } }) },
     timers: {
       setTimeout(fn, delay) { const key = ++sequence; tasks.set(key, { fn, delay }); return key; },
       clearTimeout(key) { tasks.delete(key); }
@@ -152,7 +154,118 @@ test('从 catalog 读取空闲会话的最近一轮，未知会话不会触发�
   assert.equal(f.reads.length, 1);
 });
 
-test('侧栏优先用监控状态去重，只将需要关注的会话放在焦点区', () => {
+test('工作区接口只接受已配置目标，探测失败从监控与目录去重并记录当前对话', async t => {
+  const windows = 'win-dsh';
+  const f = await fixture(t, { 'state.json': { targets: { [target]: {
+    reachable: true, sessions: [{ workspacePath: '/mock/a' }],
+    catalog: { sessions: [{ workspacePath: '/mock/a/' }, { workspacePath: '/mock/b' }, { workspacePath: 'invalid' }] }
+  } } } }, windows, { adapterMethods: {
+    [target]: { async projects() { throw new Error('fixture disconnected'); } },
+    [windows]: { async projects() { return [{ path: 'C:\\Mock\\A', label: 'Fixture' }, { path: 'c:/mock/a/' }]; } }
+  } });
+  const route = value => '/api/projects?target=' + value;
+  assert.equal((await f.request('GET', route('101-dsh'))).status, 400);
+  assert.equal((await f.request('GET', route(target), undefined, { 'X-Sidecar-Token': 'wrong' })).status, 401);
+  assert.deepEqual((await f.request('GET', route(target), undefined, { 'X-Agy-Conversation-Id': 'fixture_chat' })).body, {
+    target, projects: [{ path: '/mock/a', label: 'a' }, { path: '/mock/b', label: 'b' }], requiresPrompt: true
+  });
+  const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
+  await f.request('POST', '/api/nudge', { action: 'create', target, sessionId: 'fixture-new' }, headers);
+  assert.equal(f.files.get('prefs.json').sessions[target + ':fixture-new'].pairedConversationId, 'fixture_chat');
+  assert.deepEqual((await f.request('GET', route(windows))).body, {
+    target: windows, projects: [{ path: 'C:\\Mock\\A', label: 'Fixture' }], requiresPrompt: false
+  });
+});
+
+test('侧栏新建校验输入，标题自动生成，按首轮回执记录跟踪，优先绑定表单对话', async t => {
+  const dsh = '101-dsh';
+  const calls = [];
+  const create = endpoint => async args => {
+    calls.push([endpoint, args]);
+    if (args.workspacePath === '/missing') return { result: 'not_sent', reason: 'workspace_not_found' };
+    if (args.workspacePath === '/uncertain') return { result: 'unknown', reason: 'creation_receipt_unavailable' };
+    return { result: 'created', target: endpoint, sessionId: args.workspacePath.slice(1), ...args,
+      ...(args.prompt && { promptDelivery: args.title === 'Not sent' ? { result: 'not_sent' } : { result: 'unknown', turnId: 'initial' } }) };
+  };
+  const f = await fixture(t, {}, dsh, { lookupTitle: async id => 'Title ' + id, adapterMethods: {
+    [target]: { create: create(target) }, [dsh]: { create: create(dsh) }
+  } });
+  const post = (body, headers) => f.request('POST', '/api/create', { target, workspacePath: '/fixture', ...body },
+    { 'X-Agy-Conversation-Id': 'header_chat', ...headers });
+  assert.equal((await post({ prompt: 'Test' }, { 'X-Sidecar-Token': 'wrong' })).status, 401);
+  for (const [args, error] of [
+    [{ target: 'win-dsh' }, 'invalid_target'], [{ workspacePath: 'relative' }, 'invalid_workspace'],
+    [{ thinking: 'auto' }, 'invalid_thinking'], [{ conversationId: '--invalid' }, 'invalid_host_id'],
+    [{}, 'initial_prompt_required']
+  ]) {
+    const result = await post(args);
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, error);
+    assert.ok(result.body.message);
+  }
+  assert.deepEqual(calls, []);
+  const line = '好'.repeat(40);
+  const created = await post({ prompt: line + '\nsecond', thinking: 'xhigh', conversationId: 'body_chat' });
+  assert.equal(created.status, 200);
+  assert.deepEqual(calls[0], [target, { workspacePath: '/fixture', title: '好'.repeat(36), prompt: line + '\nsecond', thinking: 'xhigh' }]);
+  assert.equal(created.body.state.prefs.sessions[target + ':fixture'].pairedConversationId, 'body_chat');
+  assert.equal(created.body.state.targets[target].sessions.find(row => row.sessionId === 'fixture').tracking.turnId, 'initial');
+  await flush();
+  assert.equal(f.files.get('prefs.json').sessions[target + ':fixture'].pairedConversationTitle, 'Title body_chat');
+  assert.ok(f.tasks.size >= 2);
+
+  const empty = await post({ target: dsh, workspacePath: '/empty' });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(calls[1], [dsh, { workspacePath: '/empty', title: '新会话' }]);
+  assert.equal(empty.body.state.prefs.sessions[dsh + ':empty'].pairedConversationId, 'header_chat');
+  assert.ok(!empty.body.state.targets[dsh].sessions.some(row => row.sessionId === 'empty' && row.tracking));
+  const unsent = await post({ target: dsh, workspacePath: '/unsent', title: 'Not sent', prompt: 'test fixture' });
+  assert.ok(!unsent.body.state.targets[dsh].sessions.some(row => row.sessionId === 'unsent' && row.tracking));
+  const missing = await post({ workspacePath: '/missing', prompt: 'fixture' });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.message, '未在目标端找到匹配的工作区项目');
+  const unknown = await post({ workspacePath: '/uncertain', prompt: 'fixture' });
+  assert.equal(unknown.status, 409);
+  assert.match(unknown.body.message, /原窗口核对/);
+  assert.equal(calls.filter(([, args]) => args.workspacePath === '/uncertain').length, 1);
+});
+
+test('已配置 DSH 的额度刷新不阻塞状态或心跳，手动刷新和五分钟缓存去重', async t => {
+  const calls = [];
+  let resolveUsage;
+  const dsh = '101-dsh';
+  const readDshUsage = options => {
+    calls.push(options);
+    return new Promise(resolve => { resolveUsage = resolve; });
+  };
+  const f = await fixture(t, {}, dsh, { readDshUsage });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].allowLive, true);
+  assert.equal((await f.request('GET', '/api/state')).body.dshUsage.balance, null);
+  assert.equal((await f.request('POST', '/api/refresh?reason=manual', {})).status, 200);
+  assert.equal(calls.length, 1);
+  resolveUsage({ balance: 12.5, todayUsage: 2, todayCalls: 4, currency: 'CNY', source: 'local' });
+  await flush();
+  const ready = (await f.request('GET', '/api/state')).body.dshUsage;
+  assert.equal(ready.balance, 12.5);
+  assert.ok(['peak', 'valley'].includes(ready.pricingTier.tier));
+  f.tick(299_999);
+  assert.equal((await f.request('GET', '/api/state')).body.dshUsage.todayUsage, 2);
+  assert.equal(calls.length, 1);
+  f.tick(1);
+  assert.equal((await f.request('GET', '/api/state')).body.dshUsage.balance, 12.5);
+  assert.equal(calls.length, 2);
+  resolveUsage();
+  await flush();
+  await f.request('POST', '/api/refresh?reason=manual', {});
+  assert.equal(calls.length, 3);
+  resolveUsage();
+
+  const codexOnly = await fixture(t, {}, undefined, { readDshUsage: () => assert.fail('must not read DSH usage') });
+  assert.ok(!Object.hasOwn((await codexOnly.request('GET', '/api/state')).body, 'dshUsage'));
+});
+
+test('侧栏优先用监控状态去重，未绑定的活跃、未读和星标会话排在紧凑列表之前', () => {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const script = html.split('<script>')[1].split('</script>')[0];
   const start = script.indexOf('  function groupSessions(');
@@ -169,11 +282,13 @@ test('侧栏优先用监控状态去重，只将需要关注的会话放在焦�
   };
   const grouped = groups(info, row => ({ starred: row.sessionId === 'star', hidden: row.sessionId === 'hidden' }));
   assert.deepEqual(grouped.visible.map(row => [row.sessionId, row.state]), [
-    ['approval', 'waiting_approval'], ['duplicate', 'active'], ['unread', 'idle'], ['star', 'idle']
+    ['approval', 'waiting_approval']
   ]);
   assert.deepEqual(grouped.hidden.map(row => row.sessionId), ['hidden']);
-  assert.equal(grouped.recent.length, 23);
-  assert.equal(grouped.recent[0].sessionId, 'monitor-idle');
+  assert.equal(grouped.recent.length, 26);
+  assert.deepEqual(grouped.recent.slice(0, 4).map(row => [row.sessionId, row.state]), [
+    ['duplicate', 'active'], ['unread', 'idle'], ['star', 'idle'], ['monitor-idle', 'idle']
+  ]);
   assert.equal(grouped.total, 28);
   assert.equal(groups({ sessions: [], catalog: { sessions: idle } }, () => ({})).recent.length, 22);
 });
@@ -722,12 +837,15 @@ function testNode(tag) {
 }
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
-  summary, clipboard, focused = true, now = Date.now } = {}) {
+  summary, clipboard, focused = true, now = Date.now, createRoute } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
-    'target-tabs', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search'];
+    'target-tabs', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
+    'create-target', 'create-thinking', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
+    'create-submit', 'create-cancel'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
   const get = id => nodes.get(id);
+  get('create-panel').hidden = true;
   const requests = [];
   const storage = new Map(cachedTheme ? [['agy-native-bridge.theme', cachedTheme]] : []);
   const media = { matches: systemDark, addEventListener(name, fn) { this[name] = fn; } };
@@ -740,6 +858,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
       conversationId,
       fetch: async (route, options) => {
         requests.push([route, options]);
+        if (createRoute && (route === '/api/create' || route.startsWith('/api/projects?'))) return createRoute(route, options);
         if (summary && route.startsWith('/api/summary?')) return { ok: true, json: async () => summary };
         const theme = route === '/api/prefs' && JSON.parse(options.body).theme;
         if (theme) {
@@ -806,7 +925,7 @@ test('关联多个会话时默认聚焦当前对话，手动切换跨刷新保�
   const cards = () => root.children.flatMap(group => group.children.filter(node => node.tag === 'article'))
     .map(card => card.children[0].children[0].children[1].textContent);
   const quota = f.get('usage').children;
-  assert.deepEqual(quota.map(pill => pill.textContent), ['5h42%', '7d—']);
+  assert.deepEqual(quota.map(pill => pill.textContent), ['5h42%']);
   assert.equal(quota[0].children[1].children[0].style['--fill'], '42%');
   assert.equal(scope.textContent, '仅当前 (3)');
   assert.equal(scope.attributes['aria-pressed'], 'true');
@@ -819,7 +938,7 @@ test('关联多个会话时默认聚焦当前对话，手动切换跨刷新保�
   scope.onclick();
   assert.equal(scope.textContent, '仅看当前对话');
   assert.equal(tabs.hidden, false);
-  assert.equal(reminder.hidden, true);
+  assert.equal(reminder.hidden, false);
   f.update({ ...fixture, sampledAt: new Date(2000).toISOString() });
   assert.equal(scope.attributes['aria-pressed'], 'false');
   assert.deepEqual(groups(), ['win-codex']);
@@ -830,7 +949,7 @@ test('关联多个会话时默认聚焦当前对话，手动切换跨刷新保�
   assert.equal(reminder.hidden, true);
   f.switchConversation('unpaired_chat');
   assert.equal(scope.attributes['aria-pressed'], 'false');
-  assert.deepEqual(groups(), ['win-codex']);
+  assert.deepEqual(groups(), ['101-codex']);
   f.switchConversation('chat_a');
   assert.equal(scope.attributes['aria-pressed'], 'false');
   scope.onclick();
@@ -846,13 +965,13 @@ test('关联多个会话时默认聚焦当前对话，手动切换跨刷新保�
 
   scope.onclick();
   reminder.onclick();
-  assert.equal(reminder.hidden, true);
+  assert.equal(reminder.hidden, false);
   assert.equal(tabs.children[0].attributes['aria-pressed'], 'true');
   assert.ok(cards().includes('approval'));
   assert.deepEqual(f.requests.map(([route]) => route), ['/api/state']);
 });
 
-test('未绑定的对话把其他对话的完成、活动和空闲会话收进抽屉，搜索可以命中', async () => {
+test('常规浏览彻底隐藏其他对话已绑定的未审批会话，搜索仍命中', async () => {
   const target = 'win-codex';
   const now = 1_000_000;
   const finished = { ...panelRow(target, 'other-completed'), outcome: 'completed', unread: { kind: 'completed', at: now } };
@@ -874,28 +993,73 @@ test('未绑定的对话把其他对话的完成、活动和空闲会话收进�
   assert.equal(root.children[0].textContent, '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用');
   assert.equal(cards().length, 0);
   assert.match(group().children.find(node => node.className === 'compact-row').textContent, /expired-reply/);
-  const drawer = group().children.find(node => node.tag === 'details');
-  assert.equal(drawer.open, false);
-  assert.equal(drawer.children[0].textContent, '其他对话已绑定 · 3');
-  assert.match(drawer.textContent, /other-completed.*other-idle/);
-  assert.match(drawer.textContent, /other-active/);
-  assert.match(drawer.textContent, /其他对话 · 另一个任务/);
+  assert.equal(group().children.some(node => node.tag === 'details'), false);
+  assert.doesNotMatch(group().textContent, /other-completed|other-active|other-idle/);
+  assert.match(group().children[0].textContent, /1 个会话/);
 
   const search = f.get('search');
   search.value = 'other-idle';
   search.events.input();
   assert.equal(cards().length, 1);
   assert.match(cards()[0].textContent, /other-idle/);
+  assert.match(cards()[0].textContent, /其他对话 · 另一个任务/);
   assert.equal(group().children.some(node => node.tag === 'details'), false);
 
   f.get('clear-search').events.click();
   f.update({ ...snapshot, targets: { [target]: panelTarget([finished, active, expired, approval], [idle]) } });
   assert.equal(cards().length, 1);
   assert.match(cards()[0].textContent, /other-approval.*等待原窗口审批/);
+  assert.match(f.get('outside-approvals').textContent, /其他对话有 1 个待审批/);
+  assert.match(group().children[0].textContent, /2 个会话/);
   assert.equal(root.children.some(node => node.className === 'scope-hint muted'), false);
 });
 
-test('同一快照跨过未读时限后，侧栏在下次轮询将终态会话移入近期列表', async () => {
+test('未绑定的运行、未读、星标及自动读取使用紧凑行，配对、审批和搜索使用完整卡片', async () => {
+  const target = 'win-codex';
+  const now = 1_000_000;
+  const row = (id, state, fields) => ({ ...panelRow(target, id, state), ...fields });
+  const active = row('active', 'active');
+  const activeNoPath = row('active-no-path', 'active', { workspacePath: null });
+  const unread = { kind: 'completed', at: now };
+  const reply = row('reply', 'idle', { outcome: 'completed', unread });
+  const replyNoPath = row('reply-no-path', 'idle', { outcome: 'completed', unread, workspacePath: '' });
+  const star = row('favorite', 'idle');
+  const automatic = row('auto-read', 'idle');
+  const idle = row('ordinary', 'idle', { updatedAt: new Date(now).toISOString() });
+  const approval = row('approval', 'waiting_approval');
+  const snapshot = {
+    targets: { [target]: panelTarget([idle, star, reply, active, approval, automatic, activeNoPath, replyNoPath]) },
+    prefs: { sessions: { [target + ':favorite']: { starred: true }, [target + ':auto-read']: { autoRead: true } } }
+  };
+  const f = await panelFixture(snapshot, 'fixture_chat', { now: () => now });
+  const group = () => f.get('targets').children.find(node => node.tag === 'section');
+  const cards = () => group().children.filter(node => node.tag === 'article');
+  const rows = () => group().children.filter(node => node.className === 'compact-row');
+  const title = node => node.children[0].children[0].children[1].textContent;
+  assert.deepEqual(cards().map(title), ['approval']);
+  assert.deepEqual(rows().map(node => node.children[1].children.map(child => child.textContent)), [
+    ['active', 'workspace · 运行中'], ['active-no-path', '运行中'],
+    ['reply', 'workspace · 新回复'], ['reply-no-path', '新回复'],
+    ['favorite', 'workspace'], ['auto-read', 'workspace'], ['ordinary', 'workspace']
+  ]);
+  assert.equal(rows()[0].children[1].children[1].title, active.workspacePath);
+  assert.deepEqual(rows()[0].children[2].children.map(node => node.textContent), ['绑定', '引用', '展开']);
+
+  f.get('search').value = 'favorite';
+  f.get('search').events.input();
+  assert.deepEqual(cards().map(title), ['favorite']);
+  assert.equal(rows().length, 0);
+  f.get('clear-search').events.click();
+
+  f.update({ ...snapshot, prefs: { sessions: { ...snapshot.prefs.sessions,
+    [target + ':active']: { pairedConversationId: 'fixture_chat' } } } });
+  assert.deepEqual(cards().map(title), ['active']);
+  assert.match(cards()[0].className, /current-pair/);
+  f.get('current-only').onclick();
+  assert.deepEqual(cards().map(title), ['active', 'approval']);
+});
+
+test('同一快照跨过未读时限后，紧凑行在下次轮询去掉新回复提示', async () => {
   const target = 'win-codex';
   const at = 1_000_000;
   let now = at + recentUnreadMs;
@@ -903,12 +1067,14 @@ test('同一快照跨过未读时限后，侧栏在下次轮询将终态会话�
   const snapshot = { targets: { [target]: panelTarget([row]) }, prefs: { paused: true, sessions: {} } };
   const f = await panelFixture(snapshot, 'fixture_chat', { now: () => now });
   const group = () => f.get('targets').children.find(node => node.tag === 'section');
-  assert.match(group().textContent, /已完成 · 新回复/);
+  const compact = () => group().children.find(node => node.className === 'compact-row');
+  assert.equal(compact().children[1].children[1].textContent, 'workspace · 新回复');
   now++;
   await f.timer.poll();
   await flush();
   assert.doesNotMatch(group().textContent, /新回复/);
-  assert.equal(group().children.find(node => node.className === 'compact-row').children[0].title, '已完成');
+  assert.equal(compact().children[1].children[1].textContent, 'workspace');
+  assert.equal(compact().children[0].title, '已完成');
 });
 
 test('目标 Tab 按已配置端排序，有活动默认单端，未手动选择时搜索跨端', async () => {
@@ -1003,6 +1169,106 @@ test('近期会话前 8 条直接展示，余项折叠，紧凑行可绑定、�
   const tools = card.children.find(node => node.className === 'actions').children[1];
   tools.children.find(node => node.textContent === '收起').events.click();
   assert.equal(compact().length, 8);
+});
+
+test('侧栏新建表单默认选中当前端，切端更新工作区与思考强度，失败保留输入', async () => {
+  const codex = '101-codex';
+  const dsh = '101-dsh';
+  const snapshot = { prefs: { sessions: {} }, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } };
+  let finish;
+  const f = await panelFixture(snapshot, 'fixture_chat', { createRoute: (route, options) => {
+    if (route.includes('target=' + codex)) {
+      return Response.json({ projects: [{ path: '/fixture/repo', label: 'Project' }], requiresPrompt: true });
+    }
+    if (route.includes('target=' + dsh)) return Response.json({ projects: [], requiresPrompt: false });
+    const payload = JSON.parse(options.body);
+    if (payload.target === codex) {
+      return Response.json({ message: '未在目标端找到匹配的工作区项目' }, { status: 400 });
+    }
+    return new Promise(resolve => { finish = () => resolve(Response.json({
+      created: { sessionId: 'new-fixture' },
+      state: { ...snapshot, prefs: { sessions: { [dsh + ':new-fixture']: { pairedConversationId: 'fixture_chat' } } } }
+    })); });
+  } });
+  const get = f.get;
+  const findTab = name => get('target-tabs').children.find(node => node.textContent === name);
+  findTab(codex).events.click();
+  await get('new-session').onclick();
+  assert.equal(get('create-panel').hidden, false);
+  assert.equal(get('create-target').value, codex);
+  assert.equal(get('create-thinking').hidden, false);
+  assert.equal(get('create-workspace').value, '/fixture/repo');
+  await get('create-submit').onclick();
+  assert.match(get('feedback').textContent, /首条消息/);
+  assert.equal(f.requests.filter(([route]) => route === '/api/create').length, 0);
+  get('create-prompt').value = 'Fixture first line';
+  get('create-thinking').value = 'high';
+  await get('create-submit').onclick();
+  assert.deepEqual(JSON.parse(f.requests.at(-1)[1].body), {
+    target: codex, workspacePath: '/fixture/repo', prompt: 'Fixture first line', thinking: 'high', conversationId: 'fixture_chat'
+  });
+  assert.equal(get('create-panel').hidden, false);
+  assert.equal(get('create-prompt').value, 'Fixture first line');
+  assert.match(get('feedback').textContent, /未在目标端找到/);
+
+  get('create-target').value = dsh;
+  await get('create-target').events.change();
+  assert.equal(get('create-thinking').hidden, true);
+  assert.equal(get('create-workspace-input').hidden, false);
+  get('create-workspace-input').value = '/fixture/dsh';
+  get('create-prompt').value = '';
+  const submitted = get('create-submit').onclick();
+  assert.equal(get('create-submit').disabled, true);
+  assert.equal(get('create-submit').textContent, '创建中…');
+  await get('create-submit').onclick();
+  assert.equal(f.requests.filter(([route]) => route === '/api/create').length, 2);
+  assert.deepEqual(JSON.parse(f.requests.at(-1)[1].body), { target: dsh, workspacePath: '/fixture/dsh', conversationId: 'fixture_chat' });
+  finish();
+  await submitted;
+  assert.equal(get('create-panel').hidden, true);
+  assert.equal(get('create-workspace-input').value, '');
+  assert.equal(get('create-submit').textContent, '创建并绑定');
+  assert.equal(get('feedback').textContent, '已创建并绑定会话');
+});
+
+test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额、消耗、次数回退', async () => {
+  let now = Date.parse('2026-11-27T12:00:00+08:00');
+  const codex = 'win-codex';
+  const dsh = '101-dsh';
+  const usage = {
+    pricingTier: { isPeak: false, label: '谷价', multiplier: 1, reason: '工作日非峰价时段', nextChangeAt: now + 2 * 3600_000, nextLabel: '峰价' },
+    balance: 0, todayUsage: 2.4, todayCalls: 6, currency: 'USD', usageCurrency: 'CNY', source: 'deepseek-api'
+  };
+  const snapshot = { prefs: { sessions: {} }, dshUsage: usage, targets: {
+    [codex]: { ...panelTarget([]), rateLimits: { windows: { '7d': { remainingPercent: 66, resetsAt: now / 1000 + 53 * 3600 } } } },
+    [dsh]: panelTarget([])
+  } };
+  const f = await panelFixture(snapshot, '', { now: () => now });
+  const quota = () => f.get('usage').children;
+  const select = name => f.get('target-tabs').children.find(node => node.textContent === name).events.click();
+  assert.deepEqual(quota().map(node => node.textContent), ['7d66%']);
+  assert.equal(quota()[0].title, '7d 剩余 66% · 约 2天5小时 后重置');
+  now += 3600_000;
+  await f.timer.poll();
+  await flush();
+  assert.equal(quota()[0].title, '7d 剩余 66% · 约 2天4小时 后重置');
+  select(dsh);
+  assert.deepEqual(quota().map(node => node.textContent), ['谷价 1×', '$0.00']);
+  assert.match(quota()[0].className, /quota-tier-valley/);
+  assert.match(quota()[0].title, /约 1小时 后切换峰价/);
+  assert.match(quota()[1].title, /今日消耗 ¥2\.40.*来源 DeepSeek API/);
+  const update = overrides => f.update({ ...snapshot, dshUsage: { ...usage, ...overrides } });
+  update({ balance: null, pricingTier: { ...usage.pricingTier, isPeak: true, label: '峰价', multiplier: 2 } });
+  assert.equal(quota()[0].textContent, '峰价 2×');
+  assert.match(quota()[0].className, /quota-tier-peak/);
+  assert.equal(quota()[1].textContent, '今日 ¥2.40');
+  update({ balance: null, todayUsage: 0 });
+  assert.equal(quota()[1].textContent, '今日 6次');
+  update({ balance: null, todayUsage: null, todayCalls: null });
+  assert.equal(quota()[1].textContent, '本地账本 —');
+  f.update({ ...snapshot, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } });
+  select(codex);
+  assert.deepEqual(quota().map(node => node.textContent), ['7d—']);
 });
 
 test('侧栏每种请求附上合法的当前对话，切窗即时更新，非法 ID 省略', async () => {
@@ -1110,18 +1376,17 @@ test('主题使用本地缓存首帧和 Sidecar 权威值，三态切换即时�
   assert.deepEqual(f.requests.slice(1).map(([, options]) => JSON.parse(options.body).theme), ['dark', 'light', 'auto', 'light']);
 });
 
-test('其他对话卡片的更多面板收纳配对、标签和隐藏，展开后跨刷新保留', async () => {
+test('搜索到其他对话卡片后，更多面板及其展开状态跨刷新保留', async () => {
   const row = panelRow('win-codex', 'fixture-card', 'active');
   const snapshot = {
     sampledAt: new Date(1000).toISOString(), maxAutoReads: 5, targets: { 'win-codex': panelTarget([row]) },
     prefs: { sessions: { 'win-codex:fixture-card': { pairedConversationId: 'other_chat', starred: true } } }
   };
   const f = await panelFixture(snapshot, 'current_chat');
-  const drawer = () => f.get('targets').children.find(node => node.tag === 'section').children.find(node => node.tag === 'details');
-  assert.equal(drawer().open, false);
-  drawer().open = true;
-  drawer().events.toggle();
-  const card = () => drawer().children.find(node => node.tag === 'article');
+  const search = f.get('search');
+  search.value = row.title;
+  search.events.input();
+  const card = () => f.get('targets').children.find(node => node.tag === 'section').children.find(node => node.tag === 'article');
   const primary = card().children.find(node => node.className === 'actions').children[0];
   const secondary = card().children.find(node => node.className === 'actions').children[1];
   assert.deepEqual(primary.children.map(node => node.textContent), ['读取会话', '复制引用', '自动读取']);
@@ -1136,7 +1401,6 @@ test('其他对话卡片的更多面板收纳配对、标签和隐藏，展开�
   assert.equal(panel().hidden, false);
   assert.equal(more.attributes['aria-expanded'], 'true');
   f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
-  assert.equal(drawer().open, true);
   assert.equal(panel().hidden, false);
   const [form, actions] = panel().children;
   const input = form.children[0];
@@ -1154,7 +1418,8 @@ test('其他对话卡片的更多面板收纳配对、标签和隐藏，展开�
 
 test('读取会话展开现有摘要，切换收起内容时不重新请求', async () => {
   const row = panelRow('win-codex', 'fixture-summary', 'active');
-  const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) }, prefs: { sessions: {} } };
+  const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) },
+    prefs: { sessions: { [row.target + ':' + row.sessionId]: { pairedConversationId: 'fixture_chat' } } } };
   const f = await panelFixture(snapshot, 'fixture_chat', {
     summary: { messages: [{ role: 'assistant', text: 'Mock summary' }] }
   });
@@ -1176,7 +1441,8 @@ test('读取会话展开现有摘要，切换收起内容时不重新请求', as
 test('复制引用左键复制 JSON，右键禁止菜单并复制可续写提示词', async () => {
   const row = { ...panelRow('win-codex', 'fixture-reference', 'active'),
     title: ' \x00Draft\nreview\x7f ', workspacePath: '\t/mock/a\tb\r ', activeTurnId: 'fixture-turn' };
-  const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) }, prefs: { sessions: {} } };
+  const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) },
+    prefs: { sessions: { [row.target + ':' + row.sessionId]: { pairedConversationId: 'fixture_chat' } } } };
   const writes = [];
   const f = await panelFixture(snapshot, 'fixture_chat', { clipboard: { writeText: async text => writes.push(text) } });
   const copy = () => f.get('targets').children[0].children.find(node => node.tag === 'article')

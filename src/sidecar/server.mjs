@@ -8,7 +8,10 @@ import { pathToFileURL } from 'node:url';
 import { createAdapters } from '../adapters/targets.mjs';
 import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-cache.mjs';
 import { defaultMaxAutoReads, isAutoReadLimit, readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
+import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
+import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
 import { errorDetails } from '../shared/errors.mjs';
+import { workspaceKey } from '../shared/state.mjs';
 import { dshTargets } from '../shared/targets.mjs';
 import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
 import { createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
@@ -20,6 +23,12 @@ const uiPath = new URL('./ui.html', import.meta.url);
 const runtimeName = 'sidecar-runtime.json';
 const activeConversationMs = 10 * 60_000;
 const themeModes = new Set(['auto', 'dark', 'light']);
+const creationMessages = {
+  initial_prompt_required: '该端新建会话需要填写首条消息',
+  workspace_not_found: '未在目标端找到匹配的工作区项目',
+  workspace_ambiguous: '目标端有多个同路径的工作区项目，请在原窗口核对',
+  delivery_mode_unsupported: '目标端暂不支持通过侧栏新建会话'
+};
 const isSession = value => typeof value === 'string' && value.trim() && value.length <= 200;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const invalidHostIds = body => ['conversationId', 'projectId'].some(key =>
@@ -110,6 +119,7 @@ export async function startSidecar({
   timers = globalThis, notify = notifyWindows, read = readLocalJson, write = writeJsonAtomic,
   env = process.env, sendMessage = (id, message, options) => sendHostMessage(id, message, { ...options, env }),
   lookupTitle = id => readConversationTitle(id, { env }),
+  readDshUsage = options => readDshUsageSummary({ ...options, env }),
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
   const load = name => read(name, { directory });
@@ -117,6 +127,7 @@ export async function startSidecar({
     load('state.json'), load('prefs.json'), readFile(uiPath, 'utf8')
   ]);
   const targets = [...bridgeTargets, ...dshTargets.filter(target => adapters[target])];
+  const hasDsh = targets.some(target => dshTargets.includes(target));
   const isTarget = value => targets.includes(value);
   let state = initialSnapshot(previous, targets);
   const { prefs: normalizedPrefs, migrated } = asPrefs(savedPrefs, clock());
@@ -127,6 +138,18 @@ export async function startSidecar({
   const titleLookups = new Map();
   const nudgeToken = randomBytes(32).toString('hex');
   const maxAutoReads = config.sidecar?.maxAutoReads ?? defaultMaxAutoReads;
+  let usageInFlight;
+  let usageCheckedAt = -Infinity;
+  let dshUsage = { balance: null, todayUsage: null, todayCalls: null, currency: 'CNY', source: 'local' };
+
+  function refreshDshUsage(force = false) {
+    const nowMs = clock();
+    if (!hasDsh || closing || usageInFlight || (!force && nowMs - usageCheckedAt < quotaPeriodMs)) return;
+    usageCheckedAt = nowMs;
+    usageInFlight = Promise.resolve().then(() => readDshUsage({ nowMs, allowLive: true })).then(result => {
+      if (result && !closing) dshUsage = result;
+    }).catch(() => {}).finally(() => { usageInFlight = undefined; });
+  }
 
   function save(name, value) {
     const pending = writes.catch(() => {}).then(() => write(path.join(directory, name), value));
@@ -199,6 +222,7 @@ export async function startSidecar({
   const heartbeat = createHeartbeat({
     clock, timers, paused: prefs.paused,
     async probe({ reason, target: forcedTarget }) {
+      refreshDshUsage();
       const now = clock();
       const snapshots = await Promise.all(targets.map(async target => {
         const row = state.targets[target];
@@ -223,12 +247,74 @@ export async function startSidecar({
     }
   });
 
-  const view = () => ({
-    ...state, prefs, maxAutoReads,
-    targets: Object.fromEntries(targets.map(target => [
-      target, { ...state.targets[target], rateLimits: latestQuota(state, target, clock()) }
-    ]))
-  });
+  const view = () => {
+    refreshDshUsage();
+    const now = clock();
+    return {
+      ...state, prefs, maxAutoReads,
+      ...(hasDsh && { dshUsage: { ...dshUsage, pricingTier: getDeepSeekPricingTier(now) } }),
+      targets: Object.fromEntries(targets.map(target => [
+        target, { ...state.targets[target], rateLimits: latestQuota(state, target, now) }
+      ]))
+    };
+  };
+
+  async function listProjects(target) {
+    const adapter = adapters[target];
+    const live = await Promise.resolve().then(() => adapter.projects?.()).catch(() => null);
+    if (Array.isArray(live)) {
+      const projects = workspaceProjects(target, live.filter(object).map(project => ({
+        path: project.path, label: typeof project.label === 'string' ? project.label : undefined
+      })));
+      if (projects.length) return projects;
+    }
+    const row = state.targets[target];
+    return workspaceProjects(target, [...row.sessions, ...row.catalog?.sessions ?? []].map(session => ({ path: session.workspacePath })));
+  }
+
+  async function createSession(body, uiConversationId, answer) {
+    const { target, workspacePath, thinking } = body;
+    if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
+    if (typeof workspacePath !== 'string' || workspacePath.length > 4096 || !workspaceKey(target, workspacePath)) {
+      return answer(400, { error: 'invalid_workspace', message: '请填写目标端的工作区绝对路径' });
+    }
+    if (thinking !== undefined && !thinkingLevels.includes(thinking)) {
+      return answer(400, { error: 'invalid_thinking', message: '请选择有效的思考强度' });
+    }
+    if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话 ID 格式无效' });
+    if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 120))
+        || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {
+      return answer(400, { error: 'invalid_create', message: '标题或首条消息格式无效' });
+    }
+    const prompt = body.prompt?.trim() ? body.prompt : undefined;
+    if (!prompt && !dshTargets.includes(target)) {
+      return answer(400, { error: 'initial_prompt_required', message: creationMessages.initial_prompt_required });
+    }
+    const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
+    const result = await adapters[target].create({
+      workspacePath, title, ...(prompt !== undefined && { prompt }), ...(thinking && { thinking })
+    });
+    if (result.result !== 'created') {
+      const unknown = result.result === 'unknown';
+      const message = unknown ? '新建回执未确认，请在原窗口核对后再操作'
+        : Object.hasOwn(creationMessages, result.reason) ? creationMessages[result.reason] : '目标端未创建会话，请核对工作区和连接状态';
+      return answer(unknown ? 409 : 400, { error: result.reason ?? 'create_failed', message });
+    }
+    const conversationId = validHostId(body.conversationId) ? body.conversationId : uiConversationId;
+    if (validHostId(conversationId)) {
+      const key = target + ':' + result.sessionId;
+      await updatePreference(key, prior => pairConversation(prior, conversationId, clock()));
+      fillPairTitle(key, conversationId);
+    }
+    if (prompt !== undefined && result.promptDelivery?.result !== 'not_sent') {
+      await commit(recordDispatch(state, {
+        action: 'create', target, sessionId: result.sessionId, workspacePath: result.workspacePath, tracking: true,
+        turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId
+      }, clock()));
+    }
+    heartbeat.nudge(target);
+    return answer(200, { created: result, state: view() });
+  }
 
   function mergeCatalog(body) {
     const at = Date.parse(body.sampledAt);
@@ -265,13 +351,18 @@ export async function startSidecar({
       if (!internal && !uiToken && request.headers.origin && !isLoopbackOrigin(request.headers.origin)) {
         return answer(403, { error: 'invalid_origin' });
       }
-      const fromUi = (request.method === 'GET' && ['/api/state', '/api/summary'].includes(url.pathname))
-        || (request.method === 'POST' && ['/api/refresh', '/api/prefs'].includes(url.pathname));
+      const fromUi = (request.method === 'GET' && ['/api/state', '/api/summary', '/api/projects'].includes(url.pathname))
+        || (request.method === 'POST' && ['/api/refresh', '/api/prefs', '/api/create'].includes(url.pathname));
       const backgroundPoll = request.method === 'GET' && url.pathname === '/api/state'
         && request.headers['x-agy-background-poll'] === '1';
       const uiConversationId = request.headers['x-agy-conversation-id'];
       if (fromUi && !backgroundPoll && validHostId(uiConversationId)) activeConversation = { id: uiConversationId, at: clock() };
       if (request.method === 'GET' && url.pathname === '/api/state') return answer(200, view());
+      if (request.method === 'GET' && url.pathname === '/api/projects') {
+        const target = url.searchParams.get('target');
+        if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
+        return answer(200, { target, projects: await listProjects(target), requiresPrompt: !dshTargets.includes(target) });
+      }
       if (request.method === 'GET' && url.pathname === '/api/summary') {
         const target = url.searchParams.get('target');
         const id = url.searchParams.get('sessionId');
@@ -290,8 +381,11 @@ export async function startSidecar({
       if (request.method !== 'POST') return answer(404, { error: 'not_found' });
       const body = await bodyJson(request);
       if (!object(body)) return answer(400, { error: 'invalid_json' });
+      if (url.pathname === '/api/create') return await createSession(body, uiConversationId, answer);
       if (url.pathname === '/api/refresh') {
-        const result = await heartbeat.refresh(url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual');
+        const reason = url.searchParams.get('reason') === 'focus' ? 'focus' : 'manual';
+        refreshDshUsage(reason === 'manual');
+        const result = await heartbeat.refresh(reason);
         return answer(200, { ...view(), ...result });
       }
       if (url.pathname === '/api/prefs') {
@@ -425,6 +519,7 @@ export async function startSidecar({
     throw error;
   }
   for (const [key, conversationId] of migrated) fillPairTitle(key, conversationId);
+  refreshDshUsage();
   heartbeat.start();
   let closePromise;
   return {

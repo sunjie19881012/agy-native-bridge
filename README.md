@@ -1,6 +1,6 @@
 # agy-native-bridge
 
-在 Antigravity 中查看 Windows 本机和 101 Ubuntu 上的原生 Codex 及已配置的 DSH 会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道，每次工具调用结束后释放连接。审批、模型和思考强度由原窗口管理。
+在 Antigravity 中查看 Windows 本机和 101 Ubuntu 上的原生 Codex 及已配置的 DSH 会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道，每次工具调用结束后释放连接。审批在原窗口处理，模型和思考强度默认沿用原生设置。
 
 ## 离线验收
 
@@ -15,12 +15,14 @@ npm test
 
 ## 验收后安装
 
-1. 用 PowerShell 7 执行 `pwsh -File .\scripts\install.ps1`。插件同步到 `%USERPROFILE%\.gemini\config\plugins\agy-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「原生会话」侧栏看板。
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agy-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「原生会话」侧栏。
 2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
 3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
 4. 重载 Antigravity 后，可在右侧边栏「原生会话」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
 
 Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks)。
+
+安装器支持 `--dir <path>`，也可用 `ANTIGRAVITY_PLUGIN_DIR` 设置目标目录。`--dry-run` 预览，`--skip-npm` 跳过依赖安装，`--uninstall` 卸载插件。升级和卸载保留 `~/.gemini/config/agy-native-bridge/` 下的配置和偏好。
 
 ## 本机配置
 
@@ -65,6 +67,8 @@ Windows 的 `sessionsRoot` 默认取 `CODEX_HOME` 下的 `sessions`，省略 `CO
 
 目标为 `win-codex`、`101-codex` 和已配置的 `win-dsh`、`101-dsh`。默认列表包含全部已启用目标。显式调用未配置的 DSH 目标会返回 `DSH_NOT_CONFIGURED`。DSH 中断与显式 daemon 模式一样需要确认当前轮次。
 
+`bridge_create` 和 `bridge_send` 支持可选的 `thinking`、`model`。仅在显式提供且桌面 Codex 声明支持相应参数时传给原生工具。
+
 派发返回 unknown 时保留 operationId，用 bridge_read 在同一会话的用户消息中查找 [AGY_BRIDGE_OP:operationId]。显式 daemon 模式的历史若提供 clientId，会映射为 operationId。该模式也可在项目目录用以下只读命令核对：
 
 ~~~powershell
@@ -106,7 +110,9 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 重载 Antigravity 后，在辅助侧栏打开「原生会话」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
 
-其他对话的绑定会话默认收入折叠抽屉，待审批会话仍优先展示。每端直接展示 8 条近期会话，可一键绑定、复制引用或展开。其余会话可打开「更多近期会话」查看。顶部支持按标题、工作区路径或 `sessionId` 模糊搜索，能找到超出列表展示上限的会话。
+常规列表隐藏其他对话已绑定的会话，待审批会话仍展示并提醒。在「全部」视图按标题、工作区路径或 `sessionId` 模糊搜索时，可以找到这些绑定会话和超出列表展示上限的会话。每端直接展示 8 条近期会话，可一键绑定、复制引用或展开。其余会话可打开「更多近期会话」查看。
+
+点「+ 新建」，选目标和工作区后可创建并绑定当前对话。Codex 需要首条消息，可显式选思考强度，默认沿用原生设置。DSH 的首条消息可留空。顶栏在 Codex Tab 展示有数值的配额窗口和重置时间，在 DSH Tab 展示北京时间峰谷价和本机账本或余额。已配置 DSH 时，实时余额在后台按需刷新，失败保留本地账本。
 
 历史目录中未打开加载的会话显示为「未加载」，已派发待核对的任务显示为「待确认」。卡片支持：
 - **星标**：收藏置顶并纳入心跳长期盯梢；

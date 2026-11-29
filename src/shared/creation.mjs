@@ -2,6 +2,20 @@ import { notSent } from './errors.mjs';
 import { workspaceKey } from './state.mjs';
 
 const reminder = '请在原窗口核对新会话的模型、思考强度与审批策略。';
+export const thinkingLevels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+export function workspaceLabel(workspacePath) {
+  return workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath;
+}
+
+export function workspaceProjects(target, projects) {
+  const unique = new Map();
+  for (const { path, label } of projects) {
+    const key = workspaceKey(target, path);
+    if (key && !unique.has(key)) unique.set(key, { path, label: label || workspaceLabel(path) });
+  }
+  return [...unique.values()];
+}
 
 export function createdSession(target, sessionId, workspacePath, title) {
   return { result: 'created', target, sessionId, workspacePath, title, reminder };

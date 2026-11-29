@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { formatConversation, publicMessage } from '../shared/conversation.mjs';
-import { createdSession, creationFailure, matchesWorkspace } from '../shared/creation.mjs';
+import { createdSession, creationFailure, matchesWorkspace, workspaceProjects } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome } from '../shared/errors.mjs';
 import { checkIdentity, sendBlocked, sessionView, uuidPattern, withLatest, workspaceKey } from '../shared/state.mjs';
 
@@ -174,6 +174,10 @@ export class DshAdapter {
       id: task.nativeTaskId, cwd: task.workspacePath, title: this.conceal(task.title),
       status: task.running ? 'active' : 'idle', updatedAt: task.updatedAt ?? task.createdAt
     });
+  }
+
+  async projects() {
+    return workspaceProjects(this.target, (await this.directory()).map(task => ({ path: task.workspacePath })));
   }
 
   async list(limit) {

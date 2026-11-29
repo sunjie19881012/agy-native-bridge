@@ -1,12 +1,19 @@
 import { readPublicPage } from '../shared/conversation.mjs';
-import { createdSession, creationFailure, matchesWorkspace } from '../shared/creation.mjs';
+import { createdSession, creationFailure, matchesWorkspace, workspaceLabel } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome, writeFailure } from '../shared/errors.mjs';
-import { checkIdentity, sendBlocked, sessionView, withLatest } from '../shared/state.mjs';
+import { checkIdentity, sendBlocked, sessionView, withLatest, workspaceKey } from '../shared/state.mjs';
 
 const localThread = thread => [undefined, null, 'local'].includes(thread?.hostId)
   && (!thread?.kind || thread.kind === 'codex');
 const maxOutputCharsPerItem = 20_000;
 const itemPagePrefix = 'desktop-item-page:';
+
+function supportedOverrides(client, tool, { thinking, model }) {
+  return {
+    ...(thinking && client.supportsInput?.(tool, 'thinking') && { thinking }),
+    ...(model && client.supportsInput?.(tool, 'model') && { model })
+  };
+}
 
 function parseItemPage(cursor) {
   if (!cursor?.startsWith(itemPagePrefix)) return null;
@@ -174,7 +181,7 @@ export class DesktopCodex {
     });
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode }) {
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
     try {
       return await this.withPipe(async client => {
         const { thread, turns } = await this.snapshot(client, sessionId, { expectedWorkspace: expectedWorkspace ?? null });
@@ -182,7 +189,8 @@ export class DesktopCodex {
         if (blocked) return blocked;
         try {
           const receipt = await client.call('send_message_to_thread', {
-            threadId: sessionId, hostId: 'local', prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt
+            threadId: sessionId, hostId: 'local', prompt: '[AGY_BRIDGE_OP:' + operationId + ']\n' + prompt,
+            ...supportedOverrides(client, 'send_message_to_thread', { thinking, model })
           });
           if (receipt?.threadId !== sessionId) return unknownOutcome(operationId);
           return {
@@ -209,15 +217,26 @@ export class DesktopCodex {
     }
   }
 
-  async create({ workspacePath, title, prompt }) {
+  async localProjects(client) {
+    const catalog = await client.call('list_projects', {});
+    if (!Array.isArray(catalog?.projects)) {
+      throw new BridgeError('INVALID_NATIVE_RESPONSE', this.label + ' 项目列表格式有误。');
+    }
+    return catalog.projects.filter(project => localThread(project) && workspaceKey(this.target, project?.path));
+  }
+
+  async projects() {
+    return this.withPipe(async client => (await this.localProjects(client))
+      .filter(project => typeof project.projectId === 'string' && project.projectId)
+      .map(({ projectId, path, label, name }) => ({
+        projectId, path, label: [label, name].find(value => typeof value === 'string' && value.trim()) ?? workspaceLabel(path)
+      })));
+  }
+
+  async create({ workspacePath, title, prompt, thinking, model }) {
     try {
       return await this.withPipe(async client => {
-        const catalog = await client.call('list_projects', {});
-        if (!Array.isArray(catalog?.projects)) {
-          throw new BridgeError('INVALID_NATIVE_RESPONSE', this.label + ' 项目列表格式有误。');
-        }
-        const projects = catalog.projects.filter(project => localThread(project)
-          && matchesWorkspace(this.target, project.path, workspacePath));
+        const projects = (await this.localProjects(client)).filter(project => matchesWorkspace(this.target, project.path, workspacePath));
         if (projects.length !== 1) return notSent(projects.length ? 'workspace_ambiguous' : 'workspace_not_found');
         const project = projects[0];
         if (typeof project.projectId !== 'string' || !project.projectId) return notSent('workspace_not_found');
@@ -227,6 +246,7 @@ export class DesktopCodex {
         try {
           const result = await client.call('create_thread', {
             title, ...(prompt !== undefined && { prompt }),
+            ...supportedOverrides(client, 'create_thread', { thinking, model }),
             target: { type: 'project', projectId: project.projectId, environment: { type: 'local' } }
           });
           if (!localThread(result) || typeof result?.threadId !== 'string' || !result.threadId

@@ -76,7 +76,7 @@ test('MCP 工具校验、公开结果与派发参数边界', () => {
     '{bad json', initialize('2025-11-25'), ready, request(2, 'ping'),
     tool(3, 'bridge_list', {}), tool(4, 'bridge_status', session), tool(5, 'bridge_read', { ...session, maxChars: 20 }),
     tool(6, 'bridge_send', { ...send, notifyOnFinish: true, autoReadOnFinish: true }), tool(7, 'bridge_interrupt', { ...writeSession, expectedTurnId: 'old' }),
-    tool(8, 'bridge_send', { ...send, model: 'invalid' }), tool(9, 'bridge_send', { ...send, reasoningEffort: 'invalid' }),
+    tool(8, 'bridge_send', { ...send, model: 'x'.repeat(129) }), tool(9, 'bridge_send', { ...send, reasoningEffort: 'invalid' }),
     tool(10, 'bridge_send', { ...send, sandbox: 'invalid' }), tool(11, 'bridge_read', { ...session, limit: 21 }),
     tool(12, 'bridge_read', { ...session, maxChars: 24_001 }), tool(13, 'bridge_status', { ...session, target: 'invalid' }),
     tool(14, 'bridge_interrupt', writeSession), tool(15, 'reconcile', session),
@@ -120,6 +120,31 @@ test('MCP 拒绝派发和中断缺少 expectedWorkspace', () => {
     assert.equal(result.isError, true);
     assert.equal(result.structuredContent.error.code, 'INVALID_ARGUMENTS');
   }
+});
+
+test('MCP 新建与派发仅在显式提供时传递有效的 thinking 和 model', () => {
+  const create = { target: session.target, workspacePath: '/mock', title: 'Mock' };
+  const send = { ...writeSession, prompt: 'fixture' };
+  const replies = stdio([
+    initialize('2025-11-25'), ready, request(2, 'tools/list'),
+    tool(3, 'bridge_create', { ...create, thinking: 'low', model: 'fixture-model' }),
+    tool(4, 'bridge_send', { ...send, thinking: 'ultra', model: 'fixture-model' }),
+    tool(5, 'bridge_create', create), tool(6, 'bridge_create', { ...create, thinking: 'automatic' }),
+    tool(7, 'bridge_send', { ...send, thinking: '' }), tool(8, 'bridge_create', { ...create, sandbox: 'invalid' })
+  ]);
+  const byId = new Map(replies.map(reply => [reply.id, reply.result]));
+  for (const tool of byId.get(2).tools.filter(tool => ['bridge_create', 'bridge_send'].includes(tool.name))) {
+    assert.deepEqual(tool.inputSchema.properties.thinking.enum, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.equal(tool.inputSchema.properties.model.maxLength, 128);
+    assert.ok(['thinking', 'model'].every(key => !tool.inputSchema.required.includes(key)));
+  }
+  assert.equal(byId.get(3).structuredContent.thinking, 'low');
+  assert.equal(byId.get(3).structuredContent.model, 'fixture-model');
+  assert.equal(byId.get(4).structuredContent.args.thinking, 'ultra');
+  assert.equal(byId.get(4).structuredContent.args.model, 'fixture-model');
+  assert.equal(Object.hasOwn(byId.get(5).structuredContent, 'thinking'), false);
+  assert.equal(Object.hasOwn(byId.get(5).structuredContent, 'model'), false);
+  for (const id of [6, 7, 8]) assert.equal(byId.get(id).structuredContent.error.code, 'INVALID_ARGUMENTS');
 });
 
 test('Antigravity MCP 配置只预加载四个高频工具', () => {

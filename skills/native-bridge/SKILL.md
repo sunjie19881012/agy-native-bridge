@@ -17,7 +17,7 @@ description: 查看 Windows 和 101 上的原生 Codex 及已配置的 DSH 会�
 2. 派发前确认用户要求向该会话发送。为每次任务生成并保留一个 operationId。默认使用 queue。会话忙时不会实际排队，工具直接返回 not_sent 和 queue_waiting_for_idle。稍后核对会话已空闲，再重新派发。只有用户明确要求给正在执行的轮次追加输入时才使用 steer。
 3. accepted 表示原生接口已接收。Windows 和 101 默认桌面管道的 beforeTurnId 是派发前的最新轮次 ID，可在原窗口或历史中用它区分新轮次。显式配置 daemon 时，101 回执提供实际的 turnId。
 4. unknown 时停止派发。用 bridge_read 读取公开历史，核对用户消息的 operationId。仅在 101 显式 daemon 模式下，也可用 reconcile 复核。查不到记录时保持 unknown，等待原窗口确认。禁止自动重发或换一个 operationId 再发。
-5. waiting_approval 交给用户在原生窗口处理。派发沿用该会话最后一次发送时保存并已生效的模型、思考强度和审批设置。在原窗口切换模型或思考强度后，需要在原窗口发送一次，新设置才会生效。中断前用 bridge_status 获取 activeTurnId，并把用户要停止的同一轮次作为 expectedTurnId。轮次变更时重新核对用户意图。
+5. waiting_approval 交给用户在原生窗口处理。派发默认沿用该会话最后一次发送时生效的模型、思考强度和审批设置。用户明确指定时，可为桌面 Codex 的 bridge_create 或 bridge_send 提供 thinking 或 model，需原生工具声明支持。在原窗口切换模型或思考强度后，需要在原窗口发送一次，新设置才会生效。中断前用 bridge_status 获取 activeTurnId，并把用户要停止的同一轮次作为 expectedTurnId。轮次变更时重新核对用户意图。
 6. bridge_read 默认取 3 条公开消息。只有当前页不足以回答时才沿 nextCursor 继续。Windows 和 101 默认桌面管道中断返回 delivery_mode_unsupported，请在原窗口停止。
 7. bridge_list 默认读本地缓存，需要实时探测时传 fresh=true。同一会话、同一正文在 60 秒内重复派发会返回 not_sent / duplicate_send。
 8. 目标支持 win-codex、101-codex、win-dsh、101-dsh。只有配置后的 DSH 目标才会出现在默认列表和侧栏。DSH 中断使用 bridge_status 返回的原生 activeTurnId。

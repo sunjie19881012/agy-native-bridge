@@ -70,6 +70,8 @@
     border-radius: var(--radius-sm); background: var(--surface); font-size: 10px; }
   .quota-values { display: flex; justify-content: space-between; gap: 3px; color: var(--muted); line-height: 1.25; }
   .quota-values strong { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+  .quota-tier-valley { color: var(--success); }
+  .quota-tier-peak { color: var(--attention); }
   .quota-track { height: 2.5px; margin-top: 3px; border-radius: 2px; background: var(--surface-subtle); overflow: hidden; }
   .quota-fill { display: block; height: 100%; width: var(--fill, 0%); background: linear-gradient(90deg, var(--accent), var(--sky)); }
   .tool-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--border); }
@@ -104,6 +106,14 @@
   .tab-dot.attention { background: var(--attention); }
   .tab-dot.offline { background: var(--faint); }
   .tab-count { font: 10px Consolas, "Cascadia Code", monospace; opacity: .85; }
+  .create-panel { display: grid; gap: 6px; padding: 8px; margin-top: 6px; border: 1px solid var(--accent-border);
+    border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+  .create-row { display: flex; gap: 5px; align-items: center; }
+  .create-row select, .create-panel input, .create-panel textarea { width: 100%; min-width: 0; padding: 4px 6px;
+    font: inherit; font-size: 11.5px; color: var(--text); background: var(--surface-subtle);
+    border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .create-panel textarea { resize: vertical; min-height: 54px; line-height: 1.4; }
+  .create-actions { display: flex; justify-content: flex-end; gap: 5px; }
   .outside-approvals { justify-content: flex-start; width: 100%; margin-top: 7px; color: var(--attention);
     background: var(--attention-soft); border-color: rgba(245, 158, 11, 0.45); }
   .outside-approvals:hover { background: var(--attention-soft); border-color: var(--attention); }
@@ -231,6 +241,7 @@
       <div class="toolbar">
         <div class="toolbar-main">
           <button id="refresh" type="button" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 10a7 7 0 0 0-12-4L4 9m0-5v5h5m-4 5a7 7 0 0 0 12 4l3-3m0 5v-5h-5"/></svg>刷新</button>
+          <button id="new-session" type="button">+ 新建</button>
           <button id="pause" type="button" aria-pressed="false">暂停心跳</button>
           <button id="notifications" type="button" class="icon-button" title="桌面通知" aria-label="桌面通知" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0v4l1.5 2H4.5L6 14zm4 9a2 2 0 0 0 4 0"/></svg></button>
           <button id="theme-toggle" type="button" class="icon-button" title="跟随系统主题" aria-label="跟随系统主题"></button>
@@ -240,6 +251,25 @@
     </div>
   </header>
   <nav id="target-tabs" class="target-tabs" aria-label="按目标端筛选"></nav>
+  <section id="create-panel" class="create-panel" aria-label="新建会话" hidden>
+    <div class="create-row">
+      <select id="create-target" aria-label="目标端"></select>
+      <select id="create-thinking" aria-label="思考强度">
+        <option value="">默认强度</option><option value="low">low</option><option value="medium">medium</option>
+        <option value="high">high</option><option value="xhigh">xhigh</option>
+      </select>
+    </div>
+    <div class="create-row">
+      <select id="create-workspace" aria-label="项目工作区"></select>
+      <input id="create-workspace-input" aria-label="工作区绝对路径" placeholder="输入目标工作区绝对路径" hidden>
+    </div>
+    <input id="create-title" aria-label="标题" placeholder="标题（可选，留空按首条消息生成）" maxlength="120">
+    <textarea id="create-prompt" aria-label="首条消息" placeholder="首条消息（Codex 必填；DSH 可选）"></textarea>
+    <div class="create-actions">
+      <button id="create-cancel" type="button">取消</button>
+      <button id="create-submit" class="primary" type="button">创建并绑定</button>
+    </div>
+  </section>
   <button id="outside-approvals" class="outside-approvals" type="button" hidden></button>
   <p id="feedback" class="muted" aria-live="polite"></p>
   <div id="targets"></div>
@@ -264,12 +294,17 @@
   let lastFeedback;
   let searchQuery = '';
   let selectedTarget = null;
+  let shownTarget = 'all';
+  let quotaMinute;
+  let projectRequest = 0;
+  let creating = false;
   let theme = 'auto';
   let pendingTheme;
 
   function currentConversation() {
     return window.sidecar?.conversationId ?? new URLSearchParams(location.search).get('conversationId') ?? '';
   }
+  const validHostId = value => typeof value === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(value);
 
   function normalizeTheme(value) {
     return value === 'dark' || value === 'light' ? value : 'auto';
@@ -447,7 +482,7 @@
     const headers = { ...extraHeaders };
     if (token) headers['X-Sidecar-Token'] = token;
     const conversationId = currentConversation();
-    if (typeof conversationId === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(conversationId)) {
+    if (validHostId(conversationId)) {
       headers['X-Agy-Conversation-Id'] = conversationId;
     }
     const options = { headers, redirect: 'error', cache: 'no-store' };
@@ -475,8 +510,12 @@
     const now = Date.now();
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
-    const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.maxAutoReads, next.prefs, next.targets, freshReplies]);
-    if (fingerprint === renderedSnapshot) return;
+    const fingerprint = JSON.stringify([currentConversation(), next.sampledAt, next.maxAutoReads, next.prefs,
+      next.targets, next.dshUsage, freshReplies]);
+    if (fingerprint === renderedSnapshot) {
+      if (quotaMinute !== Math.floor(now / 60_000)) renderUsage(shownTarget);
+      return;
+    }
     renderedSnapshot = fingerprint;
     const confirmedTheme = normalizeTheme(next.prefs.theme);
     try { window.localStorage.setItem(themeCacheKey, confirmedTheme); } catch { /* cache is optional */ }
@@ -707,19 +746,18 @@
     const sorted = [...rows.values()].sort((a, b) => rank(b) - rank(a)
       || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     const filtering = Boolean(String(query || '').trim());
-    const eligible = onlyCurrent ? sorted.filter(row => isCurrent(row) && !pref(row).hidden) : sorted;
+    const eligible = onlyCurrent ? sorted.filter(row => isCurrent(row) && !pref(row).hidden)
+      : filtering ? sorted : sorted.filter(row => !isOtherPaired(row) || row.state === 'waiting_approval');
     const filtered = filtering ? eligible.filter(row => matchesQuery(row, query)) : eligible;
     const visible = [];
     const recent = [];
-    const otherPaired = [];
     const hidden = [];
     for (const row of filtered) {
       if (pref(row).hidden) hidden.push(row);
-      else if (!onlyCurrent && !filtering && isOtherPaired(row) && row.state !== 'waiting_approval') otherPaired.push(row);
-      else if (filtering || rank(row)) visible.push(row);
+      else if (filtering || isCurrent(row) || row.state === 'waiting_approval') visible.push(row);
       else recent.push(row);
     }
-    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, otherPaired, hidden };
+    return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden };
   }
 
   function mergedSessions(info, monitored = new Map(info.sessions.map(row => [row.sessionId, row]))) {
@@ -733,6 +771,7 @@
   function conversationScope(snapshot, currentId, overrides) {
     let pairedVisibleCount = 0;
     let outsideApprovalCount = 0;
+    let otherPairedApprovalCount = 0;
     for (const target of targets) {
       const info = snapshot.targets[target];
       if (!info) continue;
@@ -740,12 +779,15 @@
         const pref = snapshot.prefs.sessions[target + ':' + row.sessionId];
         if (pref?.hidden) continue;
         if (currentId && pref?.pairedConversationId === currentId) pairedVisibleCount++;
-        else if (row.state === 'waiting_approval') outsideApprovalCount++;
+        else if (row.state === 'waiting_approval') {
+          outsideApprovalCount++;
+          if (pref?.pairedConversationId) otherPairedApprovalCount++;
+        }
       }
     }
     const effectiveOnlyCurrent = Boolean(currentId && (overrides.has(currentId)
       ? overrides.get(currentId) : pairedVisibleCount > 0));
-    return { pairedVisibleCount, outsideApprovalCount, effectiveOnlyCurrent };
+    return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
 
   function cardState(row, reachable, isMonitored) {
@@ -804,10 +846,12 @@
     const title = el('span', 'compact-title', row.title || sessionId);
     title.title = title.textContent;
     main.append(title);
-    if (workspacePath) {
-      const workspace = el('span', 'compact-sub', workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath);
-      workspace.title = workspacePath;
-      main.append(workspace);
+    const directory = workspacePath ? workspacePath.split(/[\\/]+/).filter(Boolean).at(-1) || workspacePath : '';
+    const status = code === 'active' ? labels.active : hasNewReply(row, code) ? '新回复' : '';
+    if (directory || status) {
+      const subtitle = el('span', 'compact-sub', [directory, status].filter(Boolean).join(' · '));
+      if (workspacePath) subtitle.title = workspacePath;
+      main.append(subtitle);
     }
     const actions = el('div', 'compact-actions');
     if (currentId && preferences[key]?.pairedConversationId !== currentId) {
@@ -821,7 +865,7 @@
     return node;
   }
 
-  function renderTargetTabs(configured, onlyCurrent, filtering) {
+  function renderTargetTabs(configured, onlyCurrent, filtering, currentId) {
     const nav = byId('target-tabs');
     nav.hidden = onlyCurrent || configured.length < 2;
     nav.replaceChildren();
@@ -832,9 +876,11 @@
       let approval = false;
       let count = 0;
       for (const row of mergedSessions(info).values()) {
-        if (state.prefs.sessions[target + ':' + row.sessionId]?.hidden) continue;
+        const pref = state.prefs.sessions[target + ':' + row.sessionId];
+        if (pref?.hidden) continue;
         if (row.state === 'waiting_approval') approval = true;
-        if (row.state === 'waiting_approval' || row.state === 'active') count++;
+        if (row.state === 'waiting_approval' || (row.state === 'active'
+            && (filtering || !pref?.pairedConversationId || pref.pairedConversationId === currentId))) count++;
       }
       const status = approval ? ' attention' : count ? '' : !info.reachable && info.sampledAt ? ' offline' : null;
       return { target, status, count, reachable: info.reachable };
@@ -858,6 +904,69 @@
     return selection;
   }
 
+  function countdown(until, now) {
+    const minutes = Math.ceil((until - now) / 60_000);
+    if (minutes <= 0) return '即将';
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor(minutes / 60) % 24;
+    const rest = minutes % 60;
+    const text = days ? days + '天' + (hours ? hours + '小时' : '')
+      : hours ? hours + '小时' + (rest ? rest + '分钟' : '') : minutes + '分钟';
+    return '约 ' + text + ' 后';
+  }
+
+  function renderUsage(target) {
+    const quota = byId('usage');
+    quota.replaceChildren();
+    const now = Date.now();
+    quotaMinute = Math.floor(now / 60_000);
+    if (target.endsWith('-dsh')) {
+      quota.setAttribute('aria-label', 'DeepSeek 使用情况');
+      const { pricingTier, balance, todayUsage, todayCalls, currency, usageCurrency, source } = state.dshUsage ?? {};
+      if (pricingTier) {
+        const tier = el('div', 'quota-pill quota-tier-' + (pricingTier.isPeak ? 'peak' : 'valley'),
+          pricingTier.label + ' ' + pricingTier.multiplier + '×');
+        tier.title = pricingTier.reason + ' · ' + countdown(pricingTier.nextChangeAt, now) + '切换' + pricingTier.nextLabel;
+        quota.append(tier);
+      }
+      const money = (value, code) => (code === 'USD' ? '$' : '¥') + value.toFixed(2);
+      const available = Number.isFinite(balance) ? money(balance, currency) : '';
+      const spent = Number.isFinite(todayUsage) ? money(todayUsage, usageCurrency ?? currency) : '';
+      const calls = Number.isFinite(todayCalls) ? todayCalls + '次' : '';
+      const text = available || (todayUsage > 0 ? '今日 ' + spent : todayCalls > 0 ? '今日 ' + calls : '本地账本 —');
+      const item = el('div', 'quota-pill', text);
+      const sources = { 'deepseek-platform': 'DeepSeek 平台', 'deepseek-api': 'DeepSeek API' };
+      item.title = ['余额 ' + (available || '—'), '今日消耗 ' + (spent || '—'), '今日调用 ' + (calls || '—'),
+        '来源 ' + (sources[source] || '本地账本')].join(' · ');
+      quota.append(item);
+      return;
+    }
+    quota.setAttribute('aria-label', 'Codex 剩余额度');
+    const limits = target === 'all' ? state.targets['101-codex']?.rateLimits ?? state.targets['win-codex']?.rateLimits
+      : state.targets[target]?.rateLimits;
+    const windows = limits?.windows;
+    const hasValues = ['5h', '7d'].some(period => Number.isFinite(windows?.[period]?.remainingPercent));
+    for (const period of ['5h', '7d']) {
+      const { remainingPercent: value, resetsAt } = windows?.[period] ?? {};
+      if (!Number.isFinite(value) && (hasValues || period !== '7d')) continue;
+      const remaining = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : null;
+      const item = el('div', 'quota-pill');
+      item.title = remaining === null ? period + ' 暂无额度数据' : period + ' 剩余 ' + remaining + '%';
+      if (remaining !== null && Number.isFinite(resetsAt)) {
+        item.title += ' · ' + countdown(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt, now) + '重置';
+      }
+      const values = el('div', 'quota-values');
+      values.append(el('span', '', period), el('strong', '', remaining === null ? '—' : remaining + '%'));
+      const track = el('div', 'quota-track');
+      track.setAttribute('aria-hidden', 'true');
+      const fill = el('span', 'quota-fill');
+      fill.style.setProperty('--fill', (remaining ?? 0) + '%');
+      track.append(fill);
+      item.append(values, track);
+      quota.append(item);
+    }
+  }
+
   function render() {
     if (!state) return;
     const { prefs } = state;
@@ -870,37 +979,23 @@
     syncStatus.classList.toggle('is-pending', !state.sampledAt);
     synced.textContent = state.sampledAt ? new Date(state.sampledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '待同步';
     syncStatus.title = (prefs.paused ? '心跳已暂停 · ' : '') + (state.sampledAt ? '同步于 ' + synced.textContent : '等待首次同步');
-    const quota = byId('usage');
-    quota.replaceChildren();
-    const limits = state.targets['101-codex']?.rateLimits || state.targets['win-codex']?.rateLimits;
-    for (const period of ['5h', '7d']) {
-      const value = limits?.windows?.[period]?.remainingPercent;
-      const remaining = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : null;
-      const item = el('div', 'quota-pill');
-      const values = el('div', 'quota-values');
-      values.append(el('span', '', period), el('strong', '', remaining === null ? '—' : remaining + '%'));
-      const track = el('div', 'quota-track');
-      track.setAttribute('aria-hidden', 'true');
-      const fill = el('span', 'quota-fill');
-      fill.style.setProperty('--fill', (remaining ?? 0) + '%');
-      track.append(fill);
-      item.append(values, track);
-      quota.append(item);
-    }
     const root = byId('targets');
     root.replaceChildren();
     const currentId = currentConversation();
-    const { pairedVisibleCount, outsideApprovalCount, effectiveOnlyCurrent } = conversationScope(state, currentId, scopeOverrides);
+    const { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent } =
+      conversationScope(state, currentId, scopeOverrides);
     const scopeButton = byId('current-only');
     scopeButton.textContent = effectiveOnlyCurrent ? '仅当前 (' + pairedVisibleCount + ')' : '仅看当前对话';
     scopeButton.setAttribute('aria-pressed', String(effectiveOnlyCurrent));
     const reminder = byId('outside-approvals');
-    reminder.hidden = !(effectiveOnlyCurrent && outsideApprovalCount);
-    reminder.textContent = reminder.hidden ? '' : '其他对话有 ' + outsideApprovalCount + ' 个待审批 · 查看全部';
+    const approvalCount = effectiveOnlyCurrent ? outsideApprovalCount : otherPairedApprovalCount;
+    reminder.hidden = !approvalCount;
+    reminder.textContent = reminder.hidden ? '' : '其他对话有 ' + approvalCount + ' 个待审批 · 查看全部';
     const filtering = Boolean(searchQuery.trim());
     const narrowed = filtering || effectiveOnlyCurrent;
     const configured = targets.filter(target => state.targets[target]);
-    const shownTarget = renderTargetTabs(configured, effectiveOnlyCurrent, filtering);
+    shownTarget = renderTargetTabs(configured, effectiveOnlyCurrent, filtering, currentId);
+    renderUsage(shownTarget);
     const groups = configured.flatMap(target => {
       if (shownTarget !== 'all' && shownTarget !== target) return [];
       const info = state.targets[target];
@@ -920,7 +1015,7 @@
       root.append(el('p', 'scope-hint muted', '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用'));
     }
     for (const { target, info, grouped } of groups) {
-      const { total, matched, monitored, visible, recent, otherPaired, hidden } = grouped;
+      const { total, matched, monitored, visible, recent, hidden } = grouped;
       const group = el('section', 'group');
       const heading = el('div', 'group-head');
       const countText = !info.reachable ? (info.sampledAt ? '离线' : '待同步')
@@ -936,9 +1031,6 @@
       if (recent.length > 8) {
         group.append(sessionDrawer(target + ':more-recent', '更多近期会话 · ' + (recent.length - 8), recent.slice(8, 28), compact));
       }
-      if (otherPaired.length) {
-        group.append(sessionDrawer(target + ':other-paired', '其他对话已绑定 · ' + otherPaired.length, otherPaired, full));
-      }
       if (hidden.length) {
         group.append(sessionDrawer(target + ':hidden', '已隐藏 · ' + hidden.length, hidden, full));
       }
@@ -952,6 +1044,95 @@
     try { update(await request('/api/state', undefined, headers)); }
     catch { if (!state) feedback('等待插件侧栏服务连接'); }
   }
+
+  const createPanel = byId('create-panel');
+  const createTarget = byId('create-target');
+  const createThinking = byId('create-thinking');
+  const createWorkspace = byId('create-workspace');
+  const createPath = byId('create-workspace-input');
+  const createTitle = byId('create-title');
+  const createPrompt = byId('create-prompt');
+  const createSubmit = byId('create-submit');
+  const createCancel = byId('create-cancel');
+  let requiresPrompt = true;
+
+  function closeCreatePanel() {
+    createPanel.hidden = true;
+    projectRequest++;
+  }
+
+  async function loadProjects() {
+    const target = createTarget.value;
+    const requestId = ++projectRequest;
+    createThinking.hidden = createThinking.disabled = target.endsWith('-dsh');
+    createPath.value = '';
+    createPath.hidden = true;
+    createWorkspace.hidden = false;
+    createWorkspace.disabled = createSubmit.disabled = true;
+    createWorkspace.replaceChildren(el('option', '', '正在读取工作区…'));
+    let result;
+    try { result = await request('/api/projects?target=' + encodeURIComponent(target)); }
+    catch { /* manual entry also works when the project list is unavailable */ }
+    if (requestId !== projectRequest) return;
+    const projects = result?.projects ?? [];
+    requiresPrompt = result?.requiresPrompt ?? !target.endsWith('-dsh');
+    createWorkspace.replaceChildren(...projects.map(({ path, label }) => {
+      const option = el('option', '', label && label !== path ? label + ' · ' + path : path);
+      option.value = path;
+      return option;
+    }));
+    createWorkspace.hidden = !projects.length;
+    createWorkspace.value = projects[0]?.path ?? '';
+    createPath.hidden = Boolean(projects.length);
+    createWorkspace.disabled = createSubmit.disabled = false;
+  }
+
+  byId('new-session').onclick = () => {
+    if (creating) return;
+    if (!createPanel.hidden) return closeCreatePanel();
+    const configured = targets.filter(target => state?.targets[target]);
+    if (!configured.length) return feedback('等待同步目标端后再新建会话');
+    createTarget.replaceChildren(...configured.map(target => Object.assign(el('option', '', target), { value: target })));
+    createTarget.value = configured.includes(shownTarget) ? shownTarget : configured[0];
+    createPanel.hidden = false;
+    return loadProjects();
+  };
+  createTarget.addEventListener('change', loadProjects);
+  createCancel.onclick = closeCreatePanel;
+  createSubmit.onclick = async () => {
+    if (creating || createSubmit.disabled) return;
+    const target = createTarget.value;
+    const workspacePath = (createWorkspace.hidden ? createPath.value : createWorkspace.value).trim();
+    const title = createTitle.value.trim();
+    const prompt = createPrompt.value;
+    const thinking = createThinking.disabled ? '' : createThinking.value;
+    const conversationId = currentConversation();
+    if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
+    if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
+    const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking, createCancel, createSubmit];
+    const disabled = inputs.map(input => input.disabled);
+    creating = true;
+    inputs.forEach(input => { input.disabled = true; });
+    createSubmit.textContent = '创建中…';
+    try {
+      const next = await request('/api/create', {
+        target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
+        ...(thinking && { thinking }), ...(validHostId(conversationId) && { conversationId })
+      });
+      closeCreatePanel();
+      createTitle.value = createPrompt.value = createPath.value = createThinking.value = '';
+      update(next.state);
+      const bound = next.state.prefs.sessions[target + ':' + next.created.sessionId]?.pairedConversationId;
+      feedback(bound ? '已创建并绑定会话' : '已创建会话');
+    } catch (error) {
+      feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);
+    } finally {
+      inputs.forEach((input, index) => { input.disabled = disabled[index]; });
+      creating = false;
+      createSubmit.textContent = '创建并绑定';
+    }
+  };
+
   const onFocus = () => {
     if (state) update(state);
     if (document.visibilityState !== 'visible' || focusInFlight) return;

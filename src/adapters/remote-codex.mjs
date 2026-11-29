@@ -151,8 +151,8 @@ export class RemoteCodex {
     });
   }
 
-  async send({ sessionId, expectedWorkspace, prompt, operationId, mode }) {
-    if (this.desktop) return this.desktop.send({ sessionId, expectedWorkspace, prompt, operationId, mode });
+  async send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model }) {
+    if (this.desktop) return this.desktop.send({ sessionId, expectedWorkspace, prompt, operationId, mode, thinking, model });
     try {
       return await this.withDaemon(async client => {
         const workspace = expectedWorkspace ?? null;
@@ -208,8 +208,12 @@ export class RemoteCodex {
     }
   }
 
-  async create({ workspacePath, title, prompt }) {
-    if (this.desktop) return this.desktop.create({ workspacePath, title, prompt });
+  async projects() {
+    return this.desktop ? this.desktop.projects() : [];
+  }
+
+  async create({ workspacePath, title, prompt, thinking, model }) {
+    if (this.desktop) return this.desktop.create({ workspacePath, title, prompt, thinking, model });
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
     try {
       return await this.withDaemon(async client => {

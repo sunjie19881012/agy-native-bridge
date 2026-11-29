@@ -12,7 +12,7 @@
 
 1. **原生窗口可见会话**：发出的指令必须进入目标客户端真实的原生会话，本机或 RDP 连 101 后在原窗口立即可见完整对话。
 2. **原生窗口权限审批**：绝不代答审批、不偷偷放宽沙盒权限；触发人工审批时由原窗口正常弹窗，调度端仅感知并展示等待审批状态。
-3. **沿用会话已生效的设置**：调用 `thread/resume`、`turn/start`、`turn/steer`、`send_message_to_thread` 等原生接口时，**严禁传模型、思考强度或覆盖性沙盒参数**，完全沿用该会话最后一次发送时保存并已生效的模型、思考强度与审批设置（仅在原窗口下拉框切换但尚未发送的修改不会自动生效；须在 `SKILL.md` 提醒）。
+3. **默认沿用原生设置**：默认使用会话最后一次发送时生效的设置。P6 起仅桌面 Codex 的 `create_thread` 和 `send_message_to_thread` 可接收显式提供、且原生工具声明支持的 `thinking` 或 `model`。原窗口中仅切换下拉选项、未发送时，新设置尚未生效。所有原生调用均禁止传沙盒覆盖参数。
 4. **零中心、零数据库、零常驻隧道**：不搭建中心服务端、不写 MySQL/SQLite 业务表、不维护 101 常驻连接器与 24h SSH 长隧道。101 Codex Daemon 自身即状态源；发完指令拿到 `turn.id` 回执即可断开，随时按需重连读取状态与结果。若真机验证发现 101 桌面关闭时短连接会导致会话卸载或审批丢失，允许在 101 侧拉起按单轮次、有时限的轻量守护进程维持订阅，轮次结束即退出且绝不代答审批。
 
 ---
@@ -164,10 +164,10 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 - **兜底**：本机 Codex 若当前管道摘要缺失最终文本且轮次已 `completed`，按 `codex-rollout.mjs` 增量读取本地 `rollout-*.jsonl` 补齐。
 
 #### 4. `bridge_send`（写操作）
-- **输入**：`{ target, sessionId, expectedWorkspace, prompt, mode?: 'queue' | 'steer', operationId?: string, notifyOnFinish?: boolean, autoReadOnFinish?: boolean }`（`expectedWorkspace` **必填**）
+- **输入**：`{ target, sessionId, expectedWorkspace, prompt, mode?: 'queue' | 'steer', operationId?: string, notifyOnFinish?: boolean, autoReadOnFinish?: boolean, thinking?: string, model?: string }`（`expectedWorkspace` **必填**）
 - **行为**：
   1. 发送前先 `inspect` 目标会话当前状态，**强制核对 `sessionId` 与真实 `thread.cwd` 必须匹配调用方传入的 `expectedWorkspace`**（归一化路径比较，不符直接返回 `not_sent` / 身份不匹配，防止抄错会话 ID 发串会话）；
-  2. 不传入任何模型、思考强度或沙盒覆盖参数，沿用该会话最后一次发送时保存并已生效的设置；
+  2. 桌面管道只下传显式提供且 `send_message_to_thread` 声明支持的 `thinking`、`model`，其余设置沿用原生会话；
   3. 仅在状态允许时发送（`win-codex` 与 101 默认 A 路 `desktop-pipe` 均调 `send_message_to_thread`，若 `mode === 'queue'` 且当前 `active`，**并不在本地或远端实际排队，而是直接返回 `not_sent / queue_waiting_for_idle`**，由调用方稍后重派或等 Sidecar 提示空闲后再发，并在 `SKILL.md` 写明；仅在显式配置 B 路 `remote.transport = "daemon"` 时在 `idle` 调 `turn/start`、在 `active` 且 `mode === 'steer'` 调 `turn/steer`）；发送内容前置可追溯标记 `[AGY_BRIDGE_OP:<operationId>]`；
   4. **必须等待原生接口返回确认回执**：`desktop-pipe`（Windows 与 101 默认 A 路）回传 **`beforeTurnId`**（派活前读取到的最新轮次 ID），以便后续区分本次新产生轮次；显式 B 路 `daemon` 须含 `turnId` 后才返回 `result: 'accepted'`；
   5. 若发生超时或连接中途断开，**必须返回 `result: 'unknown'` 并提示先调 `bridge_read`（B 路可用 `reconcile`）核对，严禁内部自动重试**；P2 另加 60 秒同 `sessionId + prompt` 防手抖重投保护；
@@ -181,8 +181,8 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 - **行为**：先实探确认目标真实 `cwd` 匹配 `expectedWorkspace`（不符返回 `not_sent`），且当前 `state === 'active'`、`activeTurnId === expectedTurnId`。桌面 Codex 返回 `delivery_mode_unsupported`。显式 B 路 `daemon` 和已配置的 DSH 分别使用原生轮次 ID 和执行 ID 做条件中断。
 
 #### 6. `bridge_create`（写操作）
-- **输入**：`{ target, workspacePath, title, prompt? }`
-- **行为**：桌面 Codex 先用 `list_projects` 唯一匹配归一化的本地项目，再调用 `create_thread`。没有唯一匹配返回 `not_sent`。如果原生工具声明必需首条消息但未提供 `prompt`，返回 `not_sent / initial_prompt_required`。101 显式 daemon 使用 `thread/start`。DSH 在同工作区定位现有会话后调用 `create`，校验 `hostId`、`workspacePath`、`nativeTaskId`、`independent`。全程不覆盖模型、思考强度和沙盒。
+- **输入**：`{ target, workspacePath, title, prompt?, thinking?, model? }`
+- **行为**：桌面 Codex 先用 `list_projects` 唯一匹配归一化的本地项目，再调用 `create_thread`。没有唯一匹配返回 `not_sent`。如果原生工具声明必需首条消息但未提供 `prompt`，返回 `not_sent / initial_prompt_required`。仅在显式提供且原生工具支持时下传 `thinking`、`model`。101 显式 daemon 使用 `thread/start`。DSH 在同工作区定位现有会话后调用 `create`，校验 `hostId`、`workspacePath`、`nativeTaskId`、`independent`。
 - **回执**：`{ result: 'created', target, sessionId, workspacePath, title, reminder }`。`reminder` 为「请在原窗口核对新会话的模型、思考强度与审批策略。」显式 daemon 和 DSH 可返回独立的首轮派发回执。创建回执不明时去原窗口核对，不自动重试。创建成功后尽力通知 Sidecar。
 
 ---

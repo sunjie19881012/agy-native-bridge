@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { createAdapters } from '../adapters/targets.mjs';
 import { startRemoteWatcher } from '../adapters/remote-watcher.mjs';
 import { readConfig } from '../shared/config.mjs';
+import { thinkingLevels } from '../shared/creation.mjs';
 import { BridgeError, errorDetails } from '../shared/errors.mjs';
 import { cachedCatalog, postSidecar, readLocalJson } from '../shared/bridge-cache.mjs';
 import { latestQuota } from '../sidecar/snapshot.mjs';
@@ -19,6 +20,7 @@ const target = { type: 'string', enum: targetNames };
 const sessionId = text(200);
 const session = { target, sessionId };
 const sessionKeys = ['target', 'sessionId'];
+const overrides = { thinking: { type: 'string', enum: thinkingLevels }, model: text(128) };
 const writeSession = { ...session, expectedWorkspace: { ...text(4096), description: '目标会话预期的绝对工作区路径。' } };
 const writeSessionKeys = [...sessionKeys, 'expectedWorkspace'];
 const toolDefinition = (name, description, properties, required, readOnlyHint) => ({
@@ -36,7 +38,7 @@ const toolDefinitions = [
     ...session, cursor: text(16_384), limit: number(20, 3), maxChars: number(24_000, 12_000)
   }, sessionKeys, true),
   toolDefinition('bridge_send', '向现有原生会话提交一次消息。收到 unknown 时先核对原会话。', {
-    ...writeSession, prompt: text(128_000),
+    ...writeSession, prompt: text(128_000), ...overrides,
     mode: { type: 'string', enum: ['queue', 'steer'], default: 'queue' },
     operationId: { ...text(128), pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' },
     notifyOnFinish: { type: 'boolean' },
@@ -46,7 +48,7 @@ const toolDefinitions = [
     ...writeSession, expectedTurnId: text(200)
   }, [...writeSessionKeys, 'expectedTurnId'], false),
   toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
-    target, workspacePath: text(4096), title: text(512), prompt: text(128_000)
+    target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides
   }, ['target', 'workspacePath', 'title'], false)
 ];
 const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
@@ -129,7 +131,9 @@ export function createToolInvoker(adapters, {
     recentSends.set(key, guard);
     try {
       const result = await adapter.send({
-        sessionId: args.sessionId, expectedWorkspace: args.expectedWorkspace, prompt: args.prompt, mode, operationId
+        sessionId: args.sessionId, expectedWorkspace: args.expectedWorkspace, prompt: args.prompt, mode, operationId,
+        ...(args.thinking !== undefined && { thinking: args.thinking }),
+        ...(args.model !== undefined && { model: args.model })
       });
       if (result.result === 'not_sent') recentSends.delete(key);
       if (result.result === 'accepted') notify('/api/nudge', {
@@ -159,7 +163,11 @@ export function createToolInvoker(adapters, {
     const adapter = adapters[args.target];
     if (!adapter && dshTargets.includes(args.target)) throw unconfiguredDsh();
     if (name === 'bridge_create') {
-      const result = await adapter.create({ workspacePath: args.workspacePath, title: args.title, prompt: args.prompt });
+      const result = await adapter.create({
+        workspacePath: args.workspacePath, title: args.title, prompt: args.prompt,
+        ...(args.thinking !== undefined && { thinking: args.thinking }),
+        ...(args.model !== undefined && { model: args.model })
+      });
       if (result.result === 'created') {
         const started = args.prompt !== undefined && (result.promptDelivery === undefined || result.promptDelivery.result === 'accepted');
         notify('/api/nudge', {
