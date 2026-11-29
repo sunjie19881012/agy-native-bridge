@@ -1,13 +1,20 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import { connectDaemon } from './ssh-daemon.mjs';
 import { connectRemoteDesktop } from './ssh-desktop.mjs';
 import { DesktopCodex } from './desktop-codex.mjs';
+import { sshRelayArgs } from './ssh-relay.mjs';
+import { codexModelsRelay, combineCodexCatalog } from '../shared/codex-models.mjs';
 import { readPublicPage } from '../shared/conversation.mjs';
 import { createdSession, creationFailure } from '../shared/creation.mjs';
 import { BridgeError, notSent, preflightFailure, unknownOutcome, writeFailure } from '../shared/errors.mjs';
 import { checkIdentity, sendBlocked, sessionView, withLatest, workspaceKey } from '../shared/state.mjs';
 
 const target = '101-codex';
+const modelCacheMs = 5 * 60_000;
+const modelRequestMs = 5_000;
+const runSsh = promisify(execFile);
 
 function responseArray(result, field) {
   if (Array.isArray(result?.[field])) return result[field];
@@ -15,9 +22,11 @@ function responseArray(result, field) {
 }
 
 export class RemoteCodex {
-  constructor(config, { spawnProcess, openDaemon } = {}) {
+  constructor(config, { spawnProcess, openDaemon, execModels = runSsh, clock = Date.now } = {}) {
     this.config = config.remote;
     this.spawnProcess = spawnProcess;
+    this.execModels = execModels;
+    this.clock = clock;
     if (this.config.transport === 'daemon') {
       this.openDaemon = openDaemon ?? (() => connectDaemon(this.config, this.spawnProcess));
       this.workspaces = new Map(Object.entries(config.workspaces[target] ?? {}));
@@ -212,6 +221,23 @@ export class RemoteCodex {
     return this.desktop ? this.desktop.projects() : [];
   }
 
+  async models() {
+    if (this.modelCache?.expiresAt > this.clock()) return this.modelCache.catalog;
+    this.modelRequest ??= Promise.resolve().then(async () => {
+      const args = sshRelayArgs({ ...this.config, requestTimeoutMs: modelRequestMs }, codexModelsRelay, []);
+      const { stdout } = await this.execModels('ssh', args, {
+        encoding: 'utf8', timeout: modelRequestMs, maxBuffer: 256 * 1024, windowsHide: true
+      });
+      const result = JSON.parse(stdout);
+      const catalog = combineCodexCatalog(result, result?.models);
+      if (catalog.defaultModel || catalog.defaultThinking || catalog.models.length) {
+        this.modelCache = { catalog, expiresAt: this.clock() + modelCacheMs };
+      }
+      return catalog;
+    }).catch(() => combineCodexCatalog(null, [])).finally(() => { this.modelRequest = undefined; });
+    return this.modelRequest;
+  }
+
   async create({ workspacePath, title, prompt, thinking, model }) {
     if (this.desktop) return this.desktop.create({ workspacePath, title, prompt, thinking, model });
     if (!workspaceKey(target, workspacePath)) return notSent('workspace_not_found');
@@ -219,7 +245,7 @@ export class RemoteCodex {
       return await this.withDaemon(async client => {
         let thread;
         try {
-          ({ thread } = await client.request('thread/start', { cwd: workspacePath, ephemeral: false }));
+          ({ thread } = await client.request('thread/start', { cwd: workspacePath, ephemeral: false, ...(model && { model }) }));
           if (typeof thread?.id !== 'string' || !thread.id) return creationFailure();
           checkIdentity(target, thread, thread.id, workspacePath);
         } catch (error) {

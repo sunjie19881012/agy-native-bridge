@@ -7,6 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createAdapters } from '../adapters/targets.mjs';
 import { bridgeTargets, quotaPeriodMs, readLocalJson } from '../shared/bridge-cache.mjs';
+import { combineCodexCatalog, normalizeCodexModel } from '../shared/codex-models.mjs';
 import { defaultMaxAutoReads, isAutoReadLimit, readConfig, stateDirectory, writeJsonAtomic } from '../shared/config.mjs';
 import { thinkingLevels, workspaceProjects } from '../shared/creation.mjs';
 import { getDeepSeekPricingTier, readDshUsageSummary } from '../shared/dsh-usage.mjs';
@@ -15,13 +16,14 @@ import { workspaceKey } from '../shared/state.mjs';
 import { dshTargets } from '../shared/targets.mjs';
 import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
 import { createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
-import { readConversationTitle } from './conversation-title.mjs';
+import { readConversationInfo } from './conversation-title.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { applySamples, initialSnapshot, latestQuota, recordDispatch, watchIds } from './snapshot.mjs';
 
 const uiPath = new URL('./ui.html', import.meta.url);
 const runtimeName = 'sidecar-runtime.json';
 const activeConversationMs = 10 * 60_000;
+const draftBatchMs = 60_000;
 const themeModes = new Set(['auto', 'dark', 'light']);
 const creationMessages = {
   initial_prompt_required: '该端新建会话需要填写首条消息',
@@ -118,7 +120,9 @@ export async function startSidecar({
   config, adapters, directory = stateDirectory(), port = 0, uiToken = '', clock = Date.now,
   timers = globalThis, notify = notifyWindows, read = readLocalJson, write = writeJsonAtomic,
   env = process.env, sendMessage = (id, message, options) => sendHostMessage(id, message, { ...options, env }),
-  lookupTitle = id => readConversationTitle(id, { env }),
+  lookupTitle,
+  lookupConversation = lookupTitle ? async id => ({ title: await lookupTitle(id), createTime: null })
+    : id => readConversationInfo(id, { env }),
   readDshUsage = options => readDshUsageSummary({ ...options, env }),
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
@@ -136,6 +140,7 @@ export async function startSidecar({
   let writes = Promise.resolve();
   let closing = false;
   const titleLookups = new Map();
+  const draftBatches = new Map();
   const nudgeToken = randomBytes(32).toString('hex');
   const maxAutoReads = config.sidecar?.maxAutoReads ?? defaultMaxAutoReads;
   let usageInFlight;
@@ -202,7 +207,8 @@ export async function startSidecar({
     if (!conversationId || closing) return;
     let lookup = titleLookups.get(conversationId);
     if (!lookup) {
-      lookup = Promise.resolve().then(() => lookupTitle(conversationId)).finally(() => titleLookups.delete(conversationId));
+      lookup = Promise.resolve().then(async () => lookupTitle ? lookupTitle(conversationId)
+        : (await lookupConversation(conversationId))?.title).finally(() => titleLookups.delete(conversationId));
       titleLookups.set(conversationId, lookup);
     }
     void lookup.then(title => {
@@ -212,6 +218,35 @@ export async function startSidecar({
       return updatePreference(key, prior => prior.pairedConversationId === conversationId && prior.pairedConversationTitle !== clean
         ? { ...prior, pairedConversationTitle: clean } : prior);
     }).catch(() => {});
+  }
+
+  function draftBatch(batchId, pairId) {
+    const now = clock();
+    for (const [id, batch] of draftBatches) {
+      if (batch.expiresAt <= now) draftBatches.delete(id);
+    }
+    const batch = draftBatches.get(batchId);
+    return batch?.pairId === pairId ? batch : undefined;
+  }
+
+  function draftConflict(pairId, key, batchId) {
+    const batch = draftBatch(batchId, pairId);
+    if (Object.entries(prefs.sessions).some(([sessionKey, pref]) =>
+      pref?.pairedConversationId === pairId && batch?.committed.get(sessionKey) !== pref)) {
+      return { error: 'draft_target_not_new', message: '目标对话已存在绑定，已跳过草稿自动落盘' };
+    }
+    const existing = preference(key).pairedConversationId;
+    if (existing && existing !== pairId) {
+      return { error: 'draft_session_already_paired', message: '该会话已被其他对话绑定' };
+    }
+    return null;
+  }
+
+  function rememberDraft(batchId, pairId, key, pairedPreference) {
+    if (!batchId) return;
+    const batch = draftBatch(batchId, pairId) ?? { pairId, expiresAt: clock() + draftBatchMs, committed: new Map() };
+    batch.committed.set(key, pairedPreference);
+    draftBatches.set(batchId, batch);
   }
   const autoRead = createAutoRead({
     getPreference: preference, updatePreference,
@@ -272,6 +307,11 @@ export async function startSidecar({
     return workspaceProjects(target, [...row.sessions, ...row.catalog?.sessions ?? []].map(session => ({ path: session.workspacePath })));
   }
 
+  async function listModels(target) {
+    const catalog = await Promise.resolve().then(() => adapters[target].models?.()).catch(() => null);
+    return combineCodexCatalog(catalog, catalog?.models);
+  }
+
   async function createSession(body, uiConversationId, answer) {
     const { target, workspacePath, thinking } = body;
     if (!isTarget(target) || !adapters[target]?.create) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
@@ -281,6 +321,9 @@ export async function startSidecar({
     if (thinking !== undefined && !thinkingLevels.includes(thinking)) {
       return answer(400, { error: 'invalid_thinking', message: '请选择有效的思考强度' });
     }
+    const model = normalizeCodexModel(body.model);
+    if (body.model !== undefined && !model) return answer(400, { error: 'invalid_model', message: '模型名称格式无效' });
+    if (model && dshTargets.includes(target)) return answer(400, { error: 'model_unsupported', message: 'DSH 端暂不支持新建时覆盖模型' });
     if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id', message: 'Antigravity 对话 ID 格式无效' });
     if ((body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 120))
         || (body.prompt !== undefined && (typeof body.prompt !== 'string' || body.prompt.length > 128_000))) {
@@ -292,7 +335,7 @@ export async function startSidecar({
     }
     const title = body.title?.trim() || [...(prompt?.trim().split(/\r?\n/, 1)[0] ?? '')].slice(0, 36).join('') || '新会话';
     const result = await adapters[target].create({
-      workspacePath, title, ...(prompt !== undefined && { prompt }), ...(thinking && { thinking })
+      workspacePath, title, ...(prompt !== undefined && { prompt }), ...(thinking && { thinking }), ...(model && { model })
     });
     if (result.result !== 'created') {
       const unknown = result.result === 'unknown';
@@ -361,7 +404,11 @@ export async function startSidecar({
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
         if (!isTarget(target) || !adapters[target]) return answer(400, { error: 'invalid_target', message: '请选择已配置的目标端' });
-        return answer(200, { target, projects: await listProjects(target), requiresPrompt: !dshTargets.includes(target) });
+        const supportsModel = !dshTargets.includes(target);
+        const [projects, catalog] = await Promise.all([
+          listProjects(target), supportsModel ? listModels(target) : combineCodexCatalog(null, [])
+        ]);
+        return answer(200, { target, projects, requiresPrompt: supportsModel, supportsModel, ...catalog });
       }
       if (request.method === 'GET' && url.pathname === '/api/summary') {
         const target = url.searchParams.get('target');
@@ -390,6 +437,11 @@ export async function startSidecar({
       }
       if (url.pathname === '/api/prefs') {
         const hasTheme = Object.hasOwn(body, 'theme');
+        const isDraft = Object.hasOwn(body, 'draftAt');
+        if (isDraft && (!Number.isSafeInteger(body.draftAt) || body.draftAt <= 0 || body.pairCurrent !== true
+            || !isTarget(body.target) || !isSession(body.sessionId))) {
+          return answer(400, { error: 'invalid_draft', message: '草稿时间戳或绑定参数无效' });
+        }
         if (hasTheme && !themeModes.has(body.theme)) return answer(400, { error: 'invalid_preferences' });
         if (isTarget(body.target) && isSession(body.sessionId)) {
           const key = body.target + ':' + body.sessionId;
@@ -402,7 +454,6 @@ export async function startSidecar({
           if (body.autoReadLimit !== undefined && !isAutoReadLimit(body.autoReadLimit)) {
             return answer(400, { error: 'invalid_auto_read_limit', message: '跟进轮数上限必须是 1 到 20 的整数' });
           }
-          const current = preference(key);
           const uiBinding = validHostId(body.conversationId) ? body
             : { conversationId: validHostId(uiConversationId) ? uiConversationId : undefined };
           let pairId = body.pairedConversationId;
@@ -412,6 +463,21 @@ export async function startSidecar({
             }
             pairId = uiBinding.conversationId;
           } else if (body.pairCurrent === false) pairId = null;
+          const batchHeader = request.headers['x-agy-draft-batch'];
+          const batchId = isDraft && validHostId(batchHeader) ? batchHeader : undefined;
+          let draftTitle;
+          if (isDraft) {
+            const conflict = draftConflict(pairId, key, batchId);
+            if (conflict) return answer(409, conflict);
+            const info = await Promise.resolve().then(() => lookupConversation(pairId)).catch(() => null);
+            const latestConflict = draftConflict(pairId, key, batchId);
+            if (latestConflict) return answer(409, latestConflict);
+            if (Number.isFinite(info?.createTime) && info.createTime < body.draftAt - 2000) {
+              return answer(409, { error: 'draft_target_not_new', message: '已切换至既有对话，已跳过草稿自动落盘' });
+            }
+            draftTitle = cleanPairText(info?.title, 80);
+          }
+          const current = preference(key);
           let automatic = {};
           if (body.autoRead === true) {
             const destination = findBinding(uiBinding, current, env);
@@ -429,12 +495,18 @@ export async function startSidecar({
             }
           }
           applyGlobalPreferences(body);
-          await updatePreference(key, prior => {
+          const saving = updatePreference(key, prior => {
             const changed = { ...prior, ...automatic, ...sessionPreference(body) };
             if (body.pairLabel !== undefined) changed.pairLabel = cleanPairText(body.pairLabel, 32);
-            return pairId === undefined ? changed : pairConversation(changed, pairId, clock());
+            if (pairId === undefined) return changed;
+            const paired = pairConversation(changed, pairId, clock());
+            if (draftTitle) paired.pairedConversationTitle = draftTitle;
+            return paired;
           });
-          fillPairTitle(key, pairId);
+          const pairedPreference = preference(key);
+          await saving;
+          if (isDraft) rememberDraft(batchId, pairId, key, pairedPreference);
+          else fillPairTitle(key, pairId);
           autoRead.changed(key);
         } else {
           if (!hasTheme && typeof body.paused !== 'boolean' && typeof body.notifications !== 'boolean') {

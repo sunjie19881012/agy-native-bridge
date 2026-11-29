@@ -148,7 +148,8 @@ test('显式 101 daemon 用 thread/start 和改名创建，按需发送首条消
     ['thread/start', { cwd: '/mock/cwd/', ephemeral: false }],
     ['thread/name/set', { threadId: 'fixture-thread', name: args.title }]
   ]);
-  const withPrompt = await adapter.create({ ...args, prompt: 'mock prompt' });
+  const withPrompt = await adapter.create({ ...args, prompt: 'mock prompt', model: 'fixture-model' });
+  assert.deepEqual(calls.at(-3), ['thread/start', { cwd: '/mock/cwd/', ephemeral: false, model: 'fixture-model' }]);
   assert.equal(withPrompt.promptDelivery.result, 'accepted');
   assert.equal(withPrompt.promptDelivery.turnId, 'fixture-turn');
   assert.deepEqual(calls.at(-1), ['turn/start', {

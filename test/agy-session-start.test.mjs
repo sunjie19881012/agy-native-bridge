@@ -7,6 +7,7 @@ import { hookConversationId, sessionStartSummary } from '../src/hooks/agy-sessio
 import { checkMcp } from '../src/sidecar/doctor.mjs';
 
 const now = Date.parse('2026-11-25T07:00:00Z');
+const delegation = '。调研、排查、代码改动与自测默认交协作窗口，本端做方案、派发与验收；仅思考输出、几行微调或用户要求时本端直接做。';
 const sample = (sessions, { age = 1000, reachable = true } = {}) => ({
   intervalMs: 30_000, targets: { '101-codex': { reachable, sampledAt: new Date(now - age).toISOString(), sessions } }
 });
@@ -41,8 +42,7 @@ test('SessionStart 只注入当前对话的未隐藏配对和分工，未关联�
   const message = (conversationId, snapshot = state) =>
     sessionStartSummary(snapshot, now, { prefs, conversationId }).injectSteps?.[0].systemMessage.systemMessage;
   const first = message('chat_a', null);
-  assert.match(first, /win-dsh paired-task「示例任务」.*默认由协作窗口改动、自测/);
-  assert.match(first, /仅用户明确要求时本端才改代码/);
+  assert.equal(first, '配对 win-dsh paired-task「示例任务」' + delegation);
   assert.doesNotMatch(first, /excluded|不应注入|second/);
   assert.equal(first.split('\n').length, 1);
   assert.ok(Array.from(first).length < 120);
@@ -71,10 +71,27 @@ test('SessionStart 一对多只摘要未隐藏关联总数和最近关联会话'
   } };
   const result = sessionStartSummary(null, now, { prefs, conversationId: 'fixture_chat' });
   const message = result.injectSteps[0].systemMessage.systemMessage;
-  assert.match(message, /配对 3 个，最近 101-dsh recent-fixture「最近评审任务」/);
-  assert.match(message, /默认由协作窗口改动、自测.*仅用户明确要求时本端才改代码/);
+  assert.equal(message, '配对 3 个，最近 101-dsh recent-fixture「最近评审任务」' + delegation);
   assert.doesNotMatch(message, /earlier|same-end|hidden-item|other-chat/);
   assert.ok(Array.from(message).length < 100);
+});
+
+test('技能与规范均明确分工、视觉前置、本端例外和返修派发', () => {
+  const skill = readFileSync(new URL('../skills/native-bridge/SKILL.md', import.meta.url), 'utf8');
+  const spec = readFileSync(new URL('../SPEC.md', import.meta.url), 'utf8');
+  const skillRules = skill.match(/## 协作窗口默认分工原则([\s\S]*?)(?=\r?\n## )/)?.[1];
+  const specRules = spec.match(/- \*\*默认分工\*\*：([\s\S]*?)(?=\r?\n- \*\*本地双会话接力\*\*)/)?.[1];
+  for (const rules of [skillRules, specRules]) {
+    assert.match(rules, /已配对 Codex 或 DSH.*用户指定了协作窗口.*具体执行类工作默认交给协作窗口/);
+    for (const work of ['大范围源码阅读与检索', '日志排查', '配置与文档梳理', '脚本执行', '代码改动和自测']) {
+      assert.ok(rules.includes(work), work);
+    }
+    assert.match(rules, /纯思考与输出任务.*在本端直接完成/);
+    assert.match(rules, /改动几行.*在本端直接完成/);
+    assert.match(rules, /定向.*验收.*用户明确要求本端直接动手.*缺乏所需环境、权限、工具/);
+    assert.match(rules, /设计图、UI、网页布局、图片布局、视频剪辑.*Antigravity 先确定设计样式、视觉规范与布局方案.*协作窗口严格按规范落地/);
+    assert.match(rules, /后续任务和返修统一用 .bridge_send. 交回同一协作窗口/);
+  }
 });
 
 test('Antigravity Hook 的实际命令找不到状态时输出空 JSON，doctor 执行真实本地 MCP 握手', () => {

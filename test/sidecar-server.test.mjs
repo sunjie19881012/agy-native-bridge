@@ -7,7 +7,7 @@ import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
 import { sendHostMessage } from '../src/sidecar/auto-read.mjs';
-import { readConversationTitle } from '../src/sidecar/conversation-title.mjs';
+import { readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
 
@@ -39,7 +39,7 @@ function endpointRequest(app, method, route, value, headers = {}) {
 }
 
 async function fixture(t, saved = {}, configuredDsh, {
-  env = {}, sendMessage, readPage, sidecar, lookupTitle, readDshUsage = async () => null, adapterMethods = {}
+  env = {}, sendMessage, readPage, sidecar, lookupTitle, lookupConversation, readDshUsage = async () => null, adapterMethods = {}
 } = {}) {
   const initialAt = 1_761_000_000_000;
   let now = initialAt;
@@ -70,7 +70,7 @@ async function fixture(t, saved = {}, configuredDsh, {
   const app = await startSidecar({
     port: process.platform === 'win32' ? 41112 : 0, uiToken, clock: () => now, env,
     config: { workspaces: { [target]: { fixed: '/fixture' } }, sidecar },
-    lookupTitle, readDshUsage,
+    lookupTitle, lookupConversation, readDshUsage,
     async sendMessage(...args) { wakes.push(args); await sendMessage?.(...args); },
     adapters: { [target]: { heartbeat: heartbeat(target), read: async (...args) => {
       reads.push(args);
@@ -160,20 +160,33 @@ test('工作区接口只接受已配置目标，探测失败从监控与目录�
     reachable: true, sessions: [{ workspacePath: '/mock/a' }],
     catalog: { sessions: [{ workspacePath: '/mock/a/' }, { workspacePath: '/mock/b' }, { workspacePath: 'invalid' }] }
   } } } }, windows, { adapterMethods: {
-    [target]: { async projects() { throw new Error('fixture disconnected'); } },
+    [target]: { async projects() { throw new Error('fixture disconnected'); }, async models() {
+      return { defaultModel: 'fixture-default', defaultThinking: 'max',
+        models: [{ id: 'fixture-default', label: 'Default fixture model', efforts: ['max'], ignored: 'private fixture' }] };
+    } },
+    'win-codex': { async projects() { return [{ path: 'C:\\Mock\\Live' }]; }, async models() {
+      throw new Error('fixture catalog unavailable');
+    } },
     [windows]: { async projects() { return [{ path: 'C:\\Mock\\A', label: 'Fixture' }, { path: 'c:/mock/a/' }]; } }
   } });
   const route = value => '/api/projects?target=' + value;
   assert.equal((await f.request('GET', route('101-dsh'))).status, 400);
   assert.equal((await f.request('GET', route(target), undefined, { 'X-Sidecar-Token': 'wrong' })).status, 401);
   assert.deepEqual((await f.request('GET', route(target), undefined, { 'X-Agy-Conversation-Id': 'fixture_chat' })).body, {
-    target, projects: [{ path: '/mock/a', label: 'a' }, { path: '/mock/b', label: 'b' }], requiresPrompt: true
+    target, projects: [{ path: '/mock/a', label: 'a' }, { path: '/mock/b', label: 'b' }], requiresPrompt: true,
+    supportsModel: true, defaultModel: 'fixture-default', defaultThinking: 'max',
+    models: [{ id: 'fixture-default', label: 'Default fixture model', efforts: ['max'] }]
   });
   const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
   await f.request('POST', '/api/nudge', { action: 'create', target, sessionId: 'fixture-new' }, headers);
   assert.equal(f.files.get('prefs.json').sessions[target + ':fixture-new'].pairedConversationId, 'fixture_chat');
   assert.deepEqual((await f.request('GET', route(windows))).body, {
-    target: windows, projects: [{ path: 'C:\\Mock\\A', label: 'Fixture' }], requiresPrompt: false
+    target: windows, projects: [{ path: 'C:\\Mock\\A', label: 'Fixture' }], requiresPrompt: false,
+    supportsModel: false, defaultModel: null, defaultThinking: null, models: []
+  });
+  assert.deepEqual((await f.request('GET', route('win-codex'))).body, {
+    target: 'win-codex', projects: [{ path: 'C:\\Mock\\Live', label: 'Live' }], requiresPrompt: true,
+    supportsModel: true, defaultModel: null, defaultThinking: null, models: []
   });
 });
 
@@ -196,6 +209,8 @@ test('侧栏新建校验输入，标题自动生成，按首轮回执记录跟�
   for (const [args, error] of [
     [{ target: 'win-dsh' }, 'invalid_target'], [{ workspacePath: 'relative' }, 'invalid_workspace'],
     [{ thinking: 'auto' }, 'invalid_thinking'], [{ conversationId: '--invalid' }, 'invalid_host_id'],
+    ...['', '  ', null, 123, 'x'.repeat(129), 'model\nnext', 'model\x7f'].map(model => [{ model, prompt: 'fixture' }, 'invalid_model']),
+    [{ target: dsh, model: 'fixture-model' }, 'model_unsupported'],
     [{}, 'initial_prompt_required']
   ]) {
     const result = await post(args);
@@ -205,9 +220,11 @@ test('侧栏新建校验输入，标题自动生成，按首轮回执记录跟�
   }
   assert.deepEqual(calls, []);
   const line = '好'.repeat(40);
-  const created = await post({ prompt: line + '\nsecond', thinking: 'xhigh', conversationId: 'body_chat' });
+  const created = await post({ prompt: line + '\nsecond', thinking: 'xhigh', model: '  fixture-model  ', conversationId: 'body_chat' });
   assert.equal(created.status, 200);
-  assert.deepEqual(calls[0], [target, { workspacePath: '/fixture', title: '好'.repeat(36), prompt: line + '\nsecond', thinking: 'xhigh' }]);
+  assert.deepEqual(calls[0], [target, {
+    workspacePath: '/fixture', title: '好'.repeat(36), prompt: line + '\nsecond', thinking: 'xhigh', model: 'fixture-model'
+  }]);
   assert.equal(created.body.state.prefs.sessions[target + ':fixture'].pairedConversationId, 'body_chat');
   assert.equal(created.body.state.targets[target].sessions.find(row => row.sessionId === 'fixture').tracking.turnId, 'initial');
   await flush();
@@ -270,7 +287,7 @@ test('侧栏优先用监控状态去重，未绑定的活跃、未读和星标�
   const script = html.split('<script>')[1].split('</script>')[0];
   const start = script.indexOf('  function groupSessions(');
   const end = script.indexOf('  function sessionDrawer(', start);
-  const groups = new Function(script.slice(start, end) + '\nreturn groupSessions;')();
+  const groups = new Function('draftPairs', script.slice(start, end) + '\nreturn groupSessions;')(new Map());
   const idle = Array.from({ length: 22 }, (_, i) => ({ sessionId: 'idle-' + i, state: 'idle' }));
   const info = {
     sessions: [{ sessionId: 'duplicate', state: 'active' }, { sessionId: 'unread', state: 'idle',
@@ -298,7 +315,8 @@ test('侧栏模糊搜索支持多词子串与顺序模糊匹配，并能搜出�
   const script = html.split('<script>')[1].split('</script>')[0];
   const start = script.indexOf('  function groupSessions(');
   const end = script.indexOf('  function sessionDrawer(', start);
-  const { groupSessions, matchesQuery } = new Function(script.slice(start, end) + '\nreturn { groupSessions, matchesQuery };')();
+  const { groupSessions, matchesQuery } = new Function('draftPairs', script.slice(start, end)
+    + '\nreturn { groupSessions, matchesQuery };')(new Map());
   const tail = { sessionId: 'tail-recipe-id', title: '推进 Sample Recipe 分析任务', workspacePath: '/home/user/work/task', state: 'unknown' };
   const hidden = { sessionId: 'hidden-recipe-id', title: '已隐藏 Sample 任务', workspacePath: '/home/user/work/task', state: 'unknown' };
   const padding = Array.from({ length: 30 }, (_, i) => ({ sessionId: 'pad-' + i, title: '无关会话 ' + i, workspacePath: '/tmp', state: 'unknown' }));
@@ -761,6 +779,89 @@ test('ConversationService 标题只读查询限制为本机，优先 annotations
     fetch: forbidden }), null);
 });
 
+test('ConversationService 返回脱敏标题和毫秒创建时间，也接受缺失或无效时间', async () => {
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4555', ANTIGRAVITY_CSRF_TOKEN: 'fixture-csrf' };
+  const query = payload => readConversationInfo('fixture_chat', { env, fetch: async () => Response.json(payload) });
+  const iso = '2026-11-29T06:30:04.123Z';
+  const millis = Date.parse(iso);
+  const conversation = { annotations: { title: 'Conversation fixture-csrf' }, metadata: { createTime: iso } };
+  assert.deepEqual(await query({ conversation }), { title: 'Conversation [已遮盖]', createTime: millis });
+  const proto = { seconds: String(Math.floor(millis / 1000)), nanos: (millis % 1000) * 1e6 };
+  assert.deepEqual(await query({ metadata: { createTime: proto } }), { title: null, createTime: millis });
+  assert.deepEqual(await query({ metadata: { createTime: 'invalid' } }), { title: null, createTime: null });
+  assert.equal(await readConversationInfo('fixture_chat', { env, fetch: async () => new Response(null, { status: 404 }) }), null);
+});
+
+test('草稿落盘校验时间和目标，拒绝已有对话及已被其他对话绑定的会话', async t => {
+  const draftAt = 1_761_000_000_000;
+  const lookups = [];
+  const f = await fixture(t, { 'prefs.json': { sessions: {
+    [target + ':existing-binding']: { pairedConversationId: 'bound_chat', hidden: true },
+    [target + ':taken-session']: { pairedConversationId: 'another_chat' }
+  } } }, undefined, { lookupConversation: async conversationId => {
+    lookups.push(conversationId);
+    const createTime = draftAt - (conversationId === 'old_chat' ? 2001 : 2000);
+    return { title: '会话 ' + conversationId, createTime };
+  } });
+  const draft = (conversationId, extra) => f.request('POST', '/api/prefs', {
+    target, sessionId: 'free-session', pairCurrent: true, conversationId, draftAt, ...extra
+  });
+  for (const extra of [{ draftAt: 0 }, { draftAt: 1.5 }, { draftAt: String(draftAt) }, { draftAt: null }, { pairCurrent: false }]) {
+    const invalid = await draft('new_chat', extra);
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, 'invalid_draft');
+  }
+  const existing = await draft('bound_chat');
+  assert.deepEqual([existing.status, existing.body.error], [409, 'draft_target_not_new']);
+  const taken = await draft('new_chat', { sessionId: 'taken-session' });
+  assert.deepEqual([taken.status, taken.body.error], [409, 'draft_session_already_paired']);
+  assert.deepEqual(lookups, []);
+
+  const old = await draft('old_chat');
+  assert.equal(old.status, 409);
+  assert.deepEqual(old.body, { error: 'draft_target_not_new', message: '已切换至既有对话，已跳过草稿自动落盘' });
+  const created = await draft('new_chat');
+  assert.equal(created.status, 200);
+  assert.equal(created.body.prefs.sessions[target + ':free-session'].pairedConversationId, 'new_chat');
+  assert.equal(f.files.get('prefs.json').sessions[target + ':free-session'].pairedConversationTitle, '会话 new_chat');
+  assert.deepEqual(lookups, ['old_chat', 'new_chat']);
+});
+
+test('同批草稿逐条落盘时识别本批绑定，其他批次或已有绑定仍被拦截', async t => {
+  const draftAt = 1_761_000_000_000;
+  const f = await fixture(t, {}, undefined, { lookupTitle: async id => 'Fixture ' + id });
+  const draft = (sessionId, batchId) => f.request('POST', '/api/prefs', {
+    target, sessionId, pairCurrent: true, conversationId: 'new_chat', draftAt
+  }, { 'X-Agy-Draft-Batch': batchId });
+  const first = await draft('first', 'fixture_batch');
+  assert.equal(first.status, 200);
+  assert.equal(first.body.prefs.sessions[target + ':first'].pairedConversationTitle, 'Fixture new_chat');
+  assert.equal((await draft('second', 'different_batch')).status, 409);
+  const second = await draft('second', 'fixture_batch');
+  assert.equal(second.status, 200);
+  assert.equal(second.body.prefs.sessions[target + ':second'].pairedConversationId, 'new_chat');
+  await f.request('POST', '/api/prefs', { target, sessionId: 'third', pairCurrent: true, conversationId: 'new_chat' });
+  assert.equal((await draft('fourth', 'fixture_batch')).status, 409);
+});
+
+test('草稿等待宿主查询期间出现的新绑定会重新校验', async t => {
+  let release;
+  let entered;
+  const querying = new Promise(resolve => { entered = resolve; });
+  const f = await fixture(t, {}, undefined, {
+    lookupTitle: async () => 'Fixture title',
+    lookupConversation: () => new Promise(resolve => { release = resolve; entered(); })
+  });
+  const body = { target, sessionId: 'candidate', pairCurrent: true, conversationId: 'new_chat' };
+  const pending = f.request('POST', '/api/prefs', { ...body, draftAt: 1_761_000_000_000 });
+  await querying;
+  assert.equal((await f.request('POST', '/api/prefs', { ...body, conversationId: 'other_chat' })).status, 200);
+  release({ createTime: 1_761_000_000_001, title: 'New chat' });
+  const blocked = await pending;
+  assert.deepEqual([blocked.status, blocked.body.error], [409, 'draft_session_already_paired']);
+  assert.equal(f.files.get('prefs.json').sessions[target + ':candidate'].pairedConversationId, 'other_chat');
+});
+
 function cardFixture() {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const code = html.slice(html.indexOf('  function copyButton('), html.indexOf('  function sessionDrawer('));
@@ -770,8 +871,8 @@ function cardFixture() {
   });
   let current = 'chat_a';
   const { card, groupSessions } = new Function('el', 'currentConversation', 'button', 'autoReadControls', 'summaries',
-    'drawers', labelsCode + code + '\nreturn { card, groupSessions };')(
-    el, () => current, () => el('button'), () => el('span'), new Map(), new Set()
+    'drawers', 'draftPairs', labelsCode + code + '\nreturn { card, groupSessions };')(
+    el, () => current, () => el('button'), () => el('span'), new Map(), new Set(), new Map()
   );
   return { html, card, groupSessions, current: () => current, switchConversation: id => { current = id; } };
 }
@@ -837,22 +938,26 @@ function testNode(tag) {
 }
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
-  summary, clipboard, focused = true, now = Date.now, createRoute } = {}) {
+  summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '' } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
-    'create-target', 'create-thinking', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
+    'create-target', 'create-thinking', 'create-model', 'create-model-input', 'create-workspace', 'create-workspace-input', 'create-title', 'create-prompt',
     'create-submit', 'create-cancel'];
   const nodes = new Map(ids.map(id => [id, testNode(id)]));
   const get = id => nodes.get(id);
   get('create-panel').hidden = true;
   const requests = [];
   const storage = new Map(cachedTheme ? [['agy-native-bridge.theme', cachedTheme]] : []);
+  const draftStorageKey = 'agy-native-bridge.draft-pairs';
+  const sessionStorage = new Map(savedDrafts === undefined ? [] : [[draftStorageKey, JSON.stringify(savedDrafts)]]);
   const media = { matches: systemDark, addEventListener(name, fn) { this[name] = fn; } };
   const events = {};
   const window = {
     addEventListener(name, fn) { events[name] = fn; },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    sessionStorage: { getItem: key => sessionStorage.get(key), setItem: (key, value) => sessionStorage.set(key, value),
+      removeItem: key => sessionStorage.delete(key) },
     matchMedia: () => media,
     sidecar: {
       conversationId,
@@ -860,6 +965,11 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
         requests.push([route, options]);
         if (createRoute && (route === '/api/create' || route.startsWith('/api/projects?'))) return createRoute(route, options);
         if (summary && route.startsWith('/api/summary?')) return { ok: true, json: async () => summary };
+        if (prefsRoute && route === '/api/prefs') {
+          const response = await prefsRoute(JSON.parse(options.body), options.headers);
+          if (response.ok) snapshot = await response.clone().json();
+          return response;
+        }
         const theme = route === '/api/prefs' && JSON.parse(options.body).theme;
         if (theme) {
           if (!await saveTheme(theme)) return { ok: false, status: 503, json: async () => ({}) };
@@ -877,13 +987,19 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
   const startupTheme = document.documentElement.dataset.theme;
   const script = html.split('<script>')[1].split('</script>')[0];
   class FixtureDate extends Date { static now() { return now(); } }
-  let timer;
-  const setInterval = (poll, delay) => { timer = { poll, delay }; };
-  const { update, request } = new Function('window', 'document', 'location', 'navigator', 'Date', 'setInterval', 'setTimeout', 'clearTimeout',
-    script + '\nreturn { update, request };')(window, document, { search: '' }, { clipboard }, FixtureDate, setInterval, () => {}, () => {});
+  const intervals = new Map();
+  const setInterval = (poll, delay) => { intervals.set(delay, { poll, delay }); return delay; };
+  const clearInterval = id => intervals.delete(id);
+  const { update, request } = new Function('window', 'document', 'location', 'navigator', 'Date', 'setInterval', 'clearInterval',
+    'setTimeout', 'clearTimeout', script + '\nreturn { update, request };')(
+    window, document, { search: locationSearch }, { clipboard }, FixtureDate, setInterval, clearInterval, () => {}, () => {}
+  );
   await flush();
   return {
-    get, requests, request, storage, startupTheme, timer, events, theme: () => document.documentElement.dataset.theme,
+    get, requests, request, storage, startupTheme, intervals, timer: intervals.get(5000), events,
+    theme: () => document.documentElement.dataset.theme,
+    savedDrafts: () => JSON.parse(sessionStorage.get(draftStorageKey) ?? '[]'),
+    setConversation(id) { window.sidecar.conversationId = id; },
     setFocused(value) { focused = value; },
     setSystemDark(dark) { media.matches = dark; media.change?.(); },
     update(next = snapshot) { snapshot = next; update(snapshot); },
@@ -895,6 +1011,130 @@ const panelRow = (target, sessionId, state = 'idle') => ({
   target, sessionId, state, title: sessionId, workspacePath: '/mock/workspace'
 });
 const panelTarget = (sessions, catalog = []) => ({ reachable: true, sessions, catalog: { sessions: catalog } });
+
+test('空白对话能预绑定和取消，聚焦本地草稿，正式 ID 出现后保存并迁移视图选择', async () => {
+  const target = 'win-codex';
+  const now = 1_761_000_000_000;
+  const first = panelRow(target, 'first', 'active');
+  const second = panelRow(target, 'other');
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([first, second]) } };
+  const writes = [];
+  const f = await panelFixture(snapshot, '', { now: () => now, prefsRoute(body, headers) {
+    writes.push([body, headers]);
+    return Response.json({ ...snapshot, prefs: { sessions: { [target + ':' + first.sessionId]: { pairedConversationId: body.conversationId } } } });
+  } });
+  const root = f.get('targets');
+  const scope = f.get('current-only');
+  const group = () => root.children.find(node => node.tag === 'section');
+  const compact = () => group().children.filter(node => node.className === 'compact-row');
+  const card = () => group().children.find(node => node.tag === 'article');
+  const bind = () => compact()[0].children[2].children.find(node => node.textContent === '绑定');
+  assert.match(root.textContent, /新对话未绑定会话/);
+  scope.onclick();
+  assert.equal(scope.textContent, '仅当前 (0)');
+  root.children[0].children.find(node => node.textContent === '显示全部会话').events.click();
+  assert.equal(compact().length, 2);
+
+  bind().events.click();
+  assert.equal(scope.textContent, '仅当前 (1)');
+  assert.equal(scope.attributes['aria-pressed'], 'true');
+  assert.doesNotMatch(root.textContent, /other/);
+  assert.match(card().textContent, /预绑定 · 发首条消息后生效/);
+  assert.match(f.get('feedback').textContent, /已预绑定/);
+  assert.deepEqual(f.savedDrafts(), [[target + ':first', now]]);
+  const autoRead = card().children.find(node => node.className === 'actions').children[0].children[2].children[0];
+  autoRead.events.click();
+  assert.equal(f.get('feedback').textContent, '新对话发送首条消息后即可开启自动读取');
+  const more = card().children.find(node => node.className === 'actions').children[1].children.at(-1);
+  more.events.click();
+  const cancel = card().children.find(node => node.className === 'more-panel').children[1].children[0];
+  assert.equal(cancel.textContent, '取消绑定');
+  cancel.events.click();
+  assert.deepEqual(f.savedDrafts(), []);
+  assert.equal(compact().length, 2);
+  assert.equal(f.intervals.has(800), false);
+
+  bind().events.click();
+  scope.onclick();
+  assert.equal(scope.textContent, '仅看当前对话');
+  f.intervals.get(800).poll();
+  assert.deepEqual(f.requests.map(([route]) => route), ['/api/state']);
+  f.setConversation('--invalid');
+  f.intervals.get(800).poll();
+  assert.equal(writes.length, 0);
+  f.setConversation('new_chat');
+  f.intervals.get(800).poll();
+  await flush();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0][0], { target, sessionId: 'first', pairCurrent: true, conversationId: 'new_chat', draftAt: now });
+  assert.equal(writes[0][1]['X-Agy-Conversation-Id'], 'new_chat');
+  assert.equal(f.intervals.has(800), false);
+  assert.deepEqual(f.savedDrafts(), []);
+  assert.equal(scope.textContent, '仅看当前对话');
+  assert.match(card().textContent, /当前对话/);
+  assert.equal(f.get('feedback').textContent, '已自动绑定到当前新对话');
+});
+
+test('已存预绑定加载时剔除过期项，切到老对话后静默清空', async () => {
+  const target = 'win-codex';
+  const now = 1_761_000_000_000;
+  const old = panelRow(target, 'expired');
+  const fresh = panelRow(target, 'saved');
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([old, fresh]) } };
+  const f = await panelFixture(snapshot, '', {
+    now: () => now, savedDrafts: [[target + ':expired', now - 30 * 60_000 - 1], [target + ':saved', now - 1000]],
+    prefsRoute: () => Response.json({ error: 'draft_target_not_new', message: '目标已存在' }, { status: 409 })
+  });
+  assert.deepEqual(f.savedDrafts(), [[target + ':saved', now - 1000]]);
+  assert.equal(f.get('current-only').textContent, '仅当前 (1)');
+  f.switchConversation('old_chat');
+  await flush();
+  assert.deepEqual(f.savedDrafts(), []);
+  assert.equal(f.intervals.has(800), false);
+  assert.equal(f.get('feedback').textContent, '');
+  assert.doesNotMatch(f.get('targets').textContent, /预绑定 · 发首条消息后生效/);
+});
+
+test('空白对话通过更多操作和新建入口添加预绑定，多条草稿逐条自动落盘', async () => {
+  const target = 'win-codex';
+  const now = 1_761_000_000_000;
+  const first = panelRow(target, 'existing');
+  const created = panelRow(target, 'new-session');
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([], [first]) } };
+  const createdState = { ...snapshot, targets: { [target]: panelTarget([], [first, created]) } };
+  const committed = {};
+  const writes = [];
+  const f = await panelFixture(snapshot, '', { now: () => now, createRoute: route => route === '/api/create'
+    ? Response.json({ created: { target, sessionId: created.sessionId }, state: createdState })
+    : Response.json({ projects: [{ path: '/fixture/repo' }], requiresPrompt: true }), prefsRoute(body, headers) {
+    writes.push([body, headers['X-Agy-Draft-Batch']]);
+    committed[target + ':' + body.sessionId] = { pairedConversationId: body.conversationId };
+    return Response.json({ ...createdState, prefs: { sessions: committed } });
+  } });
+  const group = () => f.get('targets').children.find(node => node.tag === 'section');
+  const row = group().children.find(node => node.className === 'compact-row');
+  row.children[2].children.find(node => node.textContent === '展开').events.click();
+  const article = group().children.find(node => node.tag === 'article');
+  const actions = article.children.find(node => node.className === 'more-panel').children[1].children;
+  actions.find(node => node.textContent === '绑定当前对话').events.click();
+  assert.equal(f.get('current-only').textContent, '仅当前 (1)');
+  await f.get('new-session').onclick();
+  f.get('create-prompt').value = 'Fixture prompt';
+  await f.get('create-submit').onclick();
+  assert.equal(f.get('feedback').textContent, '已创建并预绑定，发送首条消息后自动生效');
+  assert.deepEqual(f.savedDrafts(), [[target + ':existing', now], [target + ':new-session', now]]);
+  assert.equal(f.get('current-only').textContent, '仅当前 (2)');
+  assert.deepEqual(writes, []);
+  f.setConversation('new_chat');
+  f.intervals.get(800).poll();
+  await flush();
+  await flush();
+  assert.deepEqual(writes.map(([body]) => body.sessionId), ['existing', 'new-session']);
+  assert.ok(writes[0][1]);
+  assert.equal(writes[0][1], writes[1][1]);
+  assert.deepEqual(f.savedDrafts(), []);
+  assert.equal(f.get('feedback').textContent, '已自动绑定到当前新对话');
+});
 
 test('关联多个会话时默认聚焦当前对话，手动切换跨刷新保留且审批兜底可查看全部', async () => {
   const fixture = {
@@ -1213,7 +1453,10 @@ test('侧栏新建表单默认选中当前端，切端更新工作区与思考�
 
   get('create-target').value = dsh;
   await get('create-target').events.change();
-  assert.equal(get('create-thinking').hidden, true);
+  assert.equal(get('create-thinking').disabled, true);
+  assert.equal(get('create-thinking').children[0].textContent, 'DSH 沿用默认');
+  assert.equal(get('create-model').disabled, true);
+  assert.equal(get('create-model').children[0].textContent, '沿用 DSH 默认模型');
   assert.equal(get('create-workspace-input').hidden, false);
   get('create-workspace-input').value = '/fixture/dsh';
   get('create-prompt').value = '';
@@ -1269,6 +1512,93 @@ test('顶栏跟随目标显示有效 Codex 窗口和重置时间，DSH 按余额
   f.update({ ...snapshot, targets: { [codex]: panelTarget([]), [dsh]: panelTarget([]) } });
   select(codex);
   assert.deepEqual(quota().map(node => node.textContent), ['7d—']);
+});
+
+test('新建面板联动模型和思考强度，可手动输入，默认值省略且失败保留选择', async () => {
+  const target = '101-codex';
+  const dsh = '101-dsh';
+  const snapshot = { prefs: { sessions: {} }, targets: { [target]: panelTarget([]), [dsh]: panelTarget([]) } };
+  const posted = [];
+  let createSucceeds = false;
+  const f = await panelFixture(snapshot, 'fixture_chat', { createRoute: (route, options) => {
+    if (route === '/api/projects?target=' + dsh) {
+      return Response.json({ projects: [], requiresPrompt: false, supportsModel: false,
+        defaultModel: null, defaultThinking: null, models: [] });
+    }
+    if (route === '/api/projects?target=' + target) {
+      return Response.json({ projects: [{ path: '/fixture/repo' }], requiresPrompt: true, supportsModel: true,
+        defaultModel: 'fixture-base', defaultThinking: 'medium', models: [
+          { id: 'fixture-base', label: 'fixture-base', efforts: ['low', 'medium'] },
+          { id: 'fixture-deep', label: 'Deep fixture', efforts: ['medium', 'max'] }
+        ] });
+    }
+    posted.push(JSON.parse(options.body));
+    return createSucceeds
+      ? Response.json({ created: { target, sessionId: 'new-fixture' }, state: snapshot })
+      : Response.json({ message: 'fixture create rejected' }, { status: 400 });
+  } });
+  const get = f.get;
+  const model = get('create-model');
+  const thinking = get('create-thinking');
+  const custom = get('create-model-input');
+  const options = node => node.children.map(option => [option.value, option.textContent]);
+  const select = value => { model.value = value; model.events.change(); };
+  await get('new-session').onclick();
+  assert.equal(model.disabled, false);
+  assert.deepEqual(options(model), [
+    ['', '默认模型 (fixture-base)'], ['fixture-base', 'fixture-base'],
+    ['fixture-deep', 'Deep fixture (fixture-deep)'], ['__custom__', '手动输入模型…']
+  ]);
+  assert.deepEqual(options(thinking), [['', '默认强度 (medium)'], ['low', 'low'], ['medium', 'medium']]);
+  thinking.value = 'medium';
+  select('fixture-deep');
+  assert.deepEqual(options(thinking), [['', '默认强度 (medium)'], ['medium', 'medium'], ['max', 'max']]);
+  assert.equal(thinking.value, 'medium');
+  thinking.value = 'max';
+  get('create-prompt').value = 'Fixture first line';
+  await get('create-submit').onclick();
+  assert.deepEqual(posted.at(-1), {
+    target, workspacePath: '/fixture/repo', prompt: 'Fixture first line', model: 'fixture-deep',
+    thinking: 'max', conversationId: 'fixture_chat'
+  });
+  assert.equal(model.value, 'fixture-deep');
+  assert.equal(thinking.value, 'max');
+
+  select('__custom__');
+  assert.equal(custom.hidden, false);
+  assert.equal(thinking.value, '');
+  await get('create-submit').onclick();
+  assert.equal(Object.hasOwn(posted.at(-1), 'model'), false);
+  assert.equal(Object.hasOwn(posted.at(-1), 'thinking'), false);
+  custom.value = '  fixture-manual  ';
+  custom.events.input();
+  assert.ok(options(thinking).some(([value]) => value === 'max'));
+  await get('create-submit').onclick();
+  assert.equal(posted.at(-1).model, 'fixture-manual');
+  assert.equal(custom.value, '  fixture-manual  ');
+
+  get('create-target').value = dsh;
+  await get('create-target').events.change();
+  assert.deepEqual(options(model), [['', '沿用 DSH 默认模型']]);
+  assert.deepEqual(options(thinking), [['', 'DSH 沿用默认']]);
+  assert.ok(model.disabled && thinking.disabled);
+  assert.ok(custom.hidden);
+  assert.equal(custom.value, '');
+
+  get('create-target').value = target;
+  await get('create-target').events.change();
+  assert.equal(model.value, '');
+  assert.equal(thinking.value, '');
+  select('__custom__');
+  custom.value = 'fixture-manual';
+  custom.events.input();
+  thinking.value = 'max';
+  createSucceeds = true;
+  await get('create-submit').onclick();
+  assert.equal(posted.at(-1).model, 'fixture-manual');
+  assert.equal(posted.at(-1).thinking, 'max');
+  assert.equal(get('create-panel').hidden, true);
+  assert.deepEqual([model.value, thinking.value, custom.value, custom.hidden], ['', '', '', true]);
 });
 
 test('侧栏每种请求附上合法的当前对话，切窗即时更新，非法 ID 省略', async () => {
@@ -1580,7 +1910,8 @@ test('终态读取精确轮次，脱敏并过滤私有输出，含完整引用�
     assert.ok(message.includes(value), value);
   }
   assert.doesNotMatch(message, /private|mock_secret|mock_api/);
-  assert.match(message, /默认通过 bridge_send 派发给协作窗口自测.*仅用户明确要求/);
+  assert.ok(message.includes('请按本 Antigravity 对话中已获授权的原任务目标做大脑验收。'
+    + '需要继续排查、翻查代码或较大修改时，默认通过 bridge_send 派发给协作窗口执行并自测，不在本端铺开查改；仅思考输出、几行微调或用户明确要求时才在本端直接动手。'));
   assert.equal(message.length, 4000);
   assert.equal(autoReadPref(f).lastAutoReadTurnId, lastTurn);
   assert.equal(autoReadPref(f).autoReadCount, 1);
@@ -1799,8 +2130,8 @@ test('自动读取控件只在开启后显示轮数，直接提交编辑值和�
     setAttribute(name, value) { this.attributes[name] = value; },
     addEventListener(name, callback) { this.events[name] = callback; }
   });
-  const controls = new Function('el', 'state', 'window', 'location', code + '\nreturn autoReadControls;')(
-    el, { maxAutoReads: 5 }, { sidecar: { projectId: 'local_project' } }, { search: '?conversationId=local_chat' }
+  const controls = new Function('el', 'state', 'window', 'currentConversation', code + '\nreturn autoReadControls;')(
+    el, { maxAutoReads: 5 }, { sidecar: { projectId: 'local_project' } }, () => 'local_chat'
   );
   const edits = [];
   const change = async edit => { edits.push(edit); return edit.autoReadLimit !== 21; };

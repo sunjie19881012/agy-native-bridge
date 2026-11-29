@@ -141,6 +141,7 @@
     font-size: 10px; font-weight: 650; }
   .badge { flex: none; white-space: nowrap; }
   .badge.active, .pair-badge.current { color: var(--accent); background: var(--accent-soft); }
+  .pair-badge.draft { background: var(--accent-soft); color: var(--accent); border: 1px dashed var(--accent-border); }
   .badge.waiting_approval { color: var(--attention); background: var(--attention-soft); }
   .badge.completed { color: var(--success); background: var(--success-soft); }
   .badge.failed { color: var(--failure); background: var(--failure-soft); }
@@ -199,8 +200,8 @@
   .compact-actions button { min-height: 22px; padding: 1px 6px; font-size: 10.5px; }
   .empty { padding: 6px 0; color: var(--muted); }
   .empty-scope { display: grid; justify-items: start; gap: 4px; margin-top: 9px; }
-  #feedback { font-size: 11px; }
-  #feedback:not(:empty) { margin-top: 4px; }
+  #feedback:not(:empty) { margin-top: 6px; padding: 4px 8px; border-radius: var(--radius-sm);
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); font-size: 11px; }
   @media (max-width: 300px) {
     main { padding: 10px; }
     .brand { gap: 4px; }
@@ -254,11 +255,10 @@
   <section id="create-panel" class="create-panel" aria-label="新建会话" hidden>
     <div class="create-row">
       <select id="create-target" aria-label="目标端"></select>
-      <select id="create-thinking" aria-label="思考强度">
-        <option value="">默认强度</option><option value="low">low</option><option value="medium">medium</option>
-        <option value="high">high</option><option value="xhigh">xhigh</option>
-      </select>
+      <select id="create-thinking" aria-label="思考强度"></select>
     </div>
+    <div class="create-row"><select id="create-model" aria-label="模型"></select></div>
+    <input id="create-model-input" aria-label="模型 ID" placeholder="输入模型 ID（留空沿用默认）" maxlength="128" hidden>
     <div class="create-row">
       <select id="create-workspace" aria-label="项目工作区"></select>
       <input id="create-workspace-input" aria-label="工作区绝对路径" placeholder="输入目标工作区绝对路径" hidden>
@@ -286,6 +286,12 @@
   const drawers = new Set();
   const expandedCompact = new Set();
   const scopeOverrides = new Map();
+  const draftStorageKey = 'agy-native-bridge.draft-pairs';
+  const draftScopeKey = '__draft__';
+  const draftTtlMs = 30 * 60_000;
+  const draftPairs = new Map();
+  let draftTimer;
+  let flushingDrafts = false;
   const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
   const themeCacheKey = 'agy-native-bridge.theme';
   let state;
@@ -302,7 +308,10 @@
   let pendingTheme;
 
   function currentConversation() {
-    return window.sidecar?.conversationId ?? new URLSearchParams(location.search).get('conversationId') ?? '';
+    const fromHost = window.sidecar?.conversationId;
+    if (validHostId(fromHost)) return fromHost;
+    const fromUrl = new URLSearchParams(location.search).get('conversationId');
+    return validHostId(fromUrl) ? fromUrl : '';
   }
   const validHostId = value => typeof value === 'string' && /^(?!-)[0-9a-zA-Z_-]{1,128}$/.test(value);
 
@@ -494,7 +503,7 @@
     const response = await (window.sidecar?.fetch || fetch)(path, options);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      throw new Error(error.message || 'HTTP ' + response.status);
+      throw Object.assign(new Error(error.message || 'HTTP ' + response.status), { status: response.status, code: error.error });
     }
     return response.json();
   }
@@ -505,8 +514,127 @@
     lastFeedback = setTimeout(() => { byId('feedback').textContent = ''; }, 4500);
   }
 
+  function storeDraftPairs() {
+    try {
+      if (draftPairs.size) window.sessionStorage.setItem(draftStorageKey, JSON.stringify([...draftPairs]));
+      else window.sessionStorage.removeItem(draftStorageKey);
+    } catch { /* prebindings still work in memory */ }
+  }
+
+  function restoreDraftPairs() {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(draftStorageKey) ?? '[]');
+      if (Array.isArray(saved)) {
+        for (const entry of saved) {
+          if (!Array.isArray(entry)) continue;
+          const [key, at] = entry;
+          const split = typeof key === 'string' ? key.indexOf(':') : -1;
+          if (split > 0 && targets.includes(key.slice(0, split)) && key.length > split + 1
+              && Number.isSafeInteger(at) && at > 0) draftPairs.set(key, at);
+        }
+      }
+    } catch { /* unavailable or malformed storage */ }
+    storeDraftPairs();
+  }
+
+  function stopDraftTimer() {
+    if (draftTimer !== undefined) clearInterval(draftTimer);
+    draftTimer = undefined;
+  }
+
+  function clearDraftPairs() {
+    draftPairs.clear();
+    storeDraftPairs();
+    scopeOverrides.delete(draftScopeKey);
+    stopDraftTimer();
+  }
+
+  function checkDraftConversation() {
+    if (flushingDrafts) return;
+    const now = Date.now();
+    let expired = false;
+    for (const [key, at] of draftPairs) {
+      if (now - at <= draftTtlMs) continue;
+      draftPairs.delete(key);
+      expired = true;
+    }
+    if (expired) {
+      if (!draftPairs.size) scopeOverrides.delete(draftScopeKey);
+      storeDraftPairs();
+      render();
+    }
+    if (!draftPairs.size) return stopDraftTimer();
+    const realId = currentConversation();
+    if (realId) {
+      stopDraftTimer();
+      void flushDraftPairs(realId);
+    } else if (draftTimer === undefined) draftTimer = setInterval(checkDraftConversation, 800);
+  }
+
+  function addDraftPair(key) {
+    draftPairs.set(key, Date.now());
+    storeDraftPairs();
+    if (scopeOverrides.get(draftScopeKey) === false) scopeOverrides.delete(draftScopeKey);
+    render();
+    feedback('已预绑定，在左侧发送首条消息后自动生效');
+    checkDraftConversation();
+  }
+
+  function removeDraftPair(key) {
+    draftPairs.delete(key);
+    if (!draftPairs.size) clearDraftPairs();
+    else storeDraftPairs();
+    render();
+  }
+
+  async function flushDraftPairs(realId) {
+    if (flushingDrafts || !validHostId(realId)) return;
+    flushingDrafts = true;
+    let saved = false;
+    let skipped = false;
+    try {
+      // A batch header lets later writes distinguish this flush's bindings from older ones.
+      const headers = draftPairs.size > 1
+        ? { 'X-Agy-Draft-Batch': Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-') } : undefined;
+      for (const [key, draftAt] of draftPairs) {
+        if (currentConversation() !== realId) break;
+        const split = key.indexOf(':');
+        const target = key.slice(0, split);
+        const sessionId = key.slice(split + 1);
+        try {
+          const next = await request('/api/prefs', { target, sessionId, pairCurrent: true, conversationId: realId, draftAt }, headers);
+          draftPairs.delete(key);
+          storeDraftPairs();
+          saved = true;
+          update(next);
+        } catch (error) {
+          if (error.status === 409 && error.code === 'draft_session_already_paired') {
+            draftPairs.delete(key);
+            skipped = true;
+            continue;
+          }
+          clearDraftPairs();
+          render();
+          if (error.status === 409 && error.code === 'draft_target_not_new') feedback('');
+          else feedback('预绑定未能确认，请核对后重新绑定');
+          return;
+        }
+      }
+      if (saved && scopeOverrides.has(draftScopeKey)) scopeOverrides.set(realId, scopeOverrides.get(draftScopeKey));
+      clearDraftPairs();
+      render();
+      if (currentConversation() === realId) {
+        if (skipped) feedback(saved ? '已自动绑定，已跳过被其他对话绑定的会话' : '该会话已被其他对话绑定');
+        else if (saved) feedback('已自动绑定到当前新对话');
+      }
+    } finally {
+      flushingDrafts = false;
+    }
+  }
+
   function update(next) {
     state = next;
+    checkDraftConversation();
     const now = Date.now();
     const freshReplies = Object.values(next.targets).reduce((count, info) =>
       count + info.sessions.filter(row => freshReply(row.unread, now)).length, 0);
@@ -604,7 +732,8 @@
     const rounds = (preference.autoReadCount ?? 0) + '/' + limit;
     const controls = el('span', 'auto-read-controls');
     const toggle = button(enabled ? '自动 ' + rounds : '自动读取', () => {
-      const conversationId = window.sidecar?.conversationId ?? new URLSearchParams(location.search).get('conversationId') ?? '';
+      const conversationId = currentConversation();
+      if (!enabled && !conversationId) return feedback('新对话发送首条消息后即可开启自动读取');
       const projectId = window.sidecar?.projectId ?? '';
       void change({ autoRead: !enabled, ...(!enabled && { conversationId, projectId }) });
     }, enabled);
@@ -637,7 +766,9 @@
     const key = row.target + ':' + row.sessionId;
     const pref = preferences[key] || {};
     const code = cardState(row, reachable, isMonitored);
-    const current = Boolean(pref.pairedConversationId && pref.pairedConversationId === currentConversation());
+    const conversationId = currentConversation();
+    const current = isCurrentSession(pref, key, conversationId);
+    const draftBound = !conversationId && current;
     const node = el('article', 'card' + (code === 'waiting_approval' ? ' attention' : '') + (current ? ' current-pair' : ''));
     const head = el('div', 'card-head');
     const heading = el('div', 'card-heading');
@@ -652,16 +783,19 @@
     const meta = el('div', 'card-meta');
     if (pref.pairedConversationId) {
       const label = pref.pairLabel || pref.pairedConversationTitle || pref.pairedConversationId.slice(0, 8);
-      const chip = el('span', 'pair-badge' + (current ? ' current' : ''), (current ? '当前对话' : '其他对话') + ' · ' + label);
+      const pairedHere = current && !draftBound;
+      const chip = el('span', 'pair-badge' + (pairedHere ? ' current' : ''), (pairedHere ? '当前对话' : '其他对话') + ' · ' + label);
       chip.title = pref.pairedConversationTitle || label;
       meta.append(chip);
+    } else if (draftBound) {
+      meta.append(el('span', 'pair-badge draft', '预绑定 · 发首条消息后生效'));
     }
     if (row.workspacePath) {
       const workspace = el('p', 'workspace', row.workspacePath);
       workspace.title = row.workspacePath;
       meta.append(workspace);
     }
-    if (pref.pairedConversationId || row.workspacePath) node.append(meta);
+    if (pref.pairedConversationId || draftBound || row.workspacePath) node.append(meta);
     const options = el('div', 'actions');
     const primary = el('div', 'actions-main');
     const secondary = el('div', 'actions-end');
@@ -672,7 +806,7 @@
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';
     star.setAttribute('aria-label', star.title);
-    const panel = pairControls(pref, current, change);
+    const panel = pairControls(pref, current, change, key, draftBound);
     panel.id = 'card-more-' + encodeURIComponent(key);
     const drawerKey = 'more:' + key;
     panel.hidden = !drawers.has(drawerKey);
@@ -709,7 +843,7 @@
     return node;
   }
 
-  function pairControls(pref, current, change) {
+  function pairControls(pref, current, change, key, draftBound) {
     const panel = el('div', 'more-panel');
     const form = el('form', 'pair-label');
     const input = el('input');
@@ -722,11 +856,11 @@
     const actions = el('div', 'pair-actions');
     const bind = button(current ? '取消绑定' : '绑定当前对话', () => {
       const conversationId = currentConversation();
-      if (!current && !conversationId) return feedback('请先打开要绑定的 Antigravity 对话');
+      if (!conversationId || draftBound) return current ? removeDraftPair(key) : addDraftPair(key);
       void change({ pairCurrent: !current, ...(!current && { conversationId }) });
     });
     actions.append(bind);
-    if (pref.pairedConversationId && !current) {
+    if (currentConversation() && pref.pairedConversationId && !current) {
       actions.append(button('取消绑定', () => change({ pairCurrent: false })));
     }
     actions.append(button(pref.hidden ? '恢复显示' : '隐藏', () => change({ hidden: !pref.hidden })));
@@ -734,10 +868,10 @@
     return panel;
   }
 
-  function groupSessions(info, pref, query = '', currentId = '', onlyCurrent = false) {
+  function groupSessions(info, pref, query = '', currentId = '', onlyCurrent = false, draftKeys = draftPairs) {
     const monitored = new Map(info.sessions.map(row => [row.sessionId, row]));
     const rows = mergedSessions(info, monitored);
-    const isCurrent = row => Boolean(currentId && pref(row).pairedConversationId === currentId);
+    const isCurrent = row => isCurrentSession(pref(row), row.target + ':' + row.sessionId, currentId, draftKeys);
     const isOtherPaired = row => Boolean(pref(row).pairedConversationId && !isCurrent(row));
     const now = Date.now();
     const rank = row => (isCurrent(row) ? 16 : 0) + (row.state === 'waiting_approval' ? 8 : 0) + (row.state === 'active' ? 4 : 0)
@@ -760,6 +894,10 @@
     return { total: eligible.length, matched: filtered.length, monitored, visible, recent, hidden };
   }
 
+  function isCurrentSession(pref, key, currentId, draftKeys = draftPairs) {
+    return currentId ? pref?.pairedConversationId === currentId : draftKeys.has(key);
+  }
+
   function mergedSessions(info, monitored = new Map(info.sessions.map(row => [row.sessionId, row]))) {
     const rows = new Map(monitored);
     for (const row of info.catalog?.sessions ?? []) {
@@ -768,7 +906,7 @@
     return rows;
   }
 
-  function conversationScope(snapshot, currentId, overrides) {
+  function conversationScope(snapshot, currentId, overrides, draftKeys = draftPairs) {
     let pairedVisibleCount = 0;
     let outsideApprovalCount = 0;
     let otherPairedApprovalCount = 0;
@@ -776,17 +914,18 @@
       const info = snapshot.targets[target];
       if (!info) continue;
       for (const row of mergedSessions(info).values()) {
-        const pref = snapshot.prefs.sessions[target + ':' + row.sessionId];
+        const key = target + ':' + row.sessionId;
+        const pref = snapshot.prefs.sessions[key];
         if (pref?.hidden) continue;
-        if (currentId && pref?.pairedConversationId === currentId) pairedVisibleCount++;
+        if (isCurrentSession(pref, key, currentId, draftKeys)) pairedVisibleCount++;
         else if (row.state === 'waiting_approval') {
           outsideApprovalCount++;
           if (pref?.pairedConversationId) otherPairedApprovalCount++;
         }
       }
     }
-    const effectiveOnlyCurrent = Boolean(currentId && (overrides.has(currentId)
-      ? overrides.get(currentId) : pairedVisibleCount > 0));
+    const scopeKey = currentId || draftScopeKey;
+    const effectiveOnlyCurrent = overrides.get(scopeKey) ?? pairedVisibleCount > 0;
     return { pairedVisibleCount, outsideApprovalCount, otherPairedApprovalCount, effectiveOnlyCurrent };
   }
 
@@ -854,8 +993,11 @@
       main.append(subtitle);
     }
     const actions = el('div', 'compact-actions');
-    if (currentId && preferences[key]?.pairedConversationId !== currentId) {
-      actions.append(button('绑定', () => setPrefs({ target, sessionId, pairCurrent: true, conversationId: currentId })));
+    if (!isCurrentSession(preferences[key], key, currentId)) {
+      actions.append(button('绑定', () => {
+        const conversationId = currentConversation();
+        return conversationId ? setPrefs({ target, sessionId, pairCurrent: true, conversationId }) : addDraftPair(key);
+      }));
     }
     actions.append(copyButton(row, '引用'), button('展开', () => {
       expandedCompact.add(key);
@@ -1002,7 +1144,8 @@
       const pref = row => prefs.sessions[target + ':' + row.sessionId] || {};
       const grouped = groupSessions(info, pref, searchQuery, currentId, effectiveOnlyCurrent);
       if (effectiveOnlyCurrent && !grouped.total) return [];
-      return [{ target, info, grouped, current: grouped.visible.some(row => currentId && pref(row).pairedConversationId === currentId) }];
+      const current = grouped.visible.some(row => isCurrentSession(pref(row), target + ':' + row.sessionId, currentId));
+      return [{ target, info, grouped, current }];
     }).sort((a, b) => Number(b.current) - Number(a.current));
     if (narrowed && !groups.some(group => group.grouped.matched > 0)) {
       const empty = el('div', 'empty-scope');
@@ -1011,8 +1154,10 @@
       root.append(empty);
       return;
     }
-    if (!narrowed && currentId && pairedVisibleCount === 0 && groups.every(({ grouped }) => !grouped.visible.length)) {
-      root.append(el('p', 'scope-hint muted', '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用'));
+    if (!narrowed && pairedVisibleCount === 0 && groups.every(({ grouped }) => !grouped.visible.length)) {
+      root.append(el('p', 'scope-hint muted', !currentId
+        ? '新对话未绑定会话 · 可先点下方「绑定」聚焦，发首条消息后自动生效'
+        : '当前对话未绑定会话 · 可从下方快速绑定或右键复制引用'));
     }
     for (const { target, info, grouped } of groups) {
       const { total, matched, monitored, visible, recent, hidden } = grouped;
@@ -1048,6 +1193,8 @@
   const createPanel = byId('create-panel');
   const createTarget = byId('create-target');
   const createThinking = byId('create-thinking');
+  const createModel = byId('create-model');
+  const createModelInput = byId('create-model-input');
   const createWorkspace = byId('create-workspace');
   const createPath = byId('create-workspace-input');
   const createTitle = byId('create-title');
@@ -1055,16 +1202,61 @@
   const createSubmit = byId('create-submit');
   const createCancel = byId('create-cancel');
   let requiresPrompt = true;
+  let createCatalog = { supportsModel: false, models: [] };
+  const customModel = '__custom__';
+  const fallbackEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const createOption = (value, label = value) => Object.assign(el('option', '', label), { value });
 
   function closeCreatePanel() {
     createPanel.hidden = true;
     projectRequest++;
   }
 
+  function selectedCreateModel() {
+    return createModel.value === customModel ? createModelInput.value.trim() : createModel.value;
+  }
+
+  function updateCreateThinking() {
+    const { supportsModel, defaultModel, defaultThinking, models } = createCatalog;
+    createModelInput.hidden = !supportsModel || createModel.value !== customModel;
+    if (!supportsModel) {
+      createThinking.replaceChildren(createOption('', 'DSH 沿用默认'));
+      createThinking.value = '';
+      return;
+    }
+    const selected = selectedCreateModel() || defaultModel;
+    const supported = models.find(model => model.id === selected)?.efforts;
+    const efforts = supported?.length ? supported : fallbackEfforts;
+    const previous = createThinking.value;
+    const label = defaultThinking ? '默认强度 (' + defaultThinking + ')' : '默认强度';
+    createThinking.replaceChildren(createOption('', label), ...efforts.map(effort => createOption(effort)));
+    createThinking.value = efforts.includes(previous) ? previous : '';
+  }
+
+  function showCreateModels(result, target) {
+    const supportsModel = result?.supportsModel ?? !target.endsWith('-dsh');
+    createCatalog = { supportsModel, defaultModel: result?.defaultModel, defaultThinking: result?.defaultThinking,
+      models: result?.models ?? [] };
+    createModel.disabled = createThinking.disabled = !supportsModel;
+    if (supportsModel) {
+      const label = createCatalog.defaultModel ? '默认模型 (' + createCatalog.defaultModel + ')' : '默认模型';
+      const options = createCatalog.models.filter(model => model.id !== customModel).map(({ id, label }) =>
+        createOption(id, label && label !== id ? label + ' (' + id + ')' : id));
+      createModel.replaceChildren(createOption('', label), ...options, createOption(customModel, '手动输入模型…'));
+    } else {
+      createModel.replaceChildren(createOption('', '沿用 DSH 默认模型'));
+    }
+    createModel.value = '';
+    updateCreateThinking();
+  }
+
   async function loadProjects() {
     const target = createTarget.value;
     const requestId = ++projectRequest;
-    createThinking.hidden = createThinking.disabled = target.endsWith('-dsh');
+    createModel.disabled = createThinking.disabled = true;
+    createModelInput.hidden = true;
+    createModelInput.value = createThinking.value = '';
+    createModel.replaceChildren(createOption('', '正在读取模型…'));
     createPath.value = '';
     createPath.hidden = true;
     createWorkspace.hidden = false;
@@ -1076,6 +1268,7 @@
     if (requestId !== projectRequest) return;
     const projects = result?.projects ?? [];
     requiresPrompt = result?.requiresPrompt ?? !target.endsWith('-dsh');
+    showCreateModels(result, target);
     createWorkspace.replaceChildren(...projects.map(({ path, label }) => {
       const option = el('option', '', label && label !== path ? label + ' · ' + path : path);
       option.value = path;
@@ -1098,6 +1291,8 @@
     return loadProjects();
   };
   createTarget.addEventListener('change', loadProjects);
+  createModel.addEventListener('change', updateCreateThinking);
+  createModelInput.addEventListener('input', updateCreateThinking);
   createCancel.onclick = closeCreatePanel;
   createSubmit.onclick = async () => {
     if (creating || createSubmit.disabled) return;
@@ -1106,10 +1301,12 @@
     const title = createTitle.value.trim();
     const prompt = createPrompt.value;
     const thinking = createThinking.disabled ? '' : createThinking.value;
+    const model = createCatalog.supportsModel ? selectedCreateModel() : '';
     const conversationId = currentConversation();
     if (!workspacePath) return feedback('请选择或填写目标端的工作区绝对路径');
     if (requiresPrompt && !prompt.trim()) return feedback('该端新建会话需要填写首条消息');
-    const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking, createCancel, createSubmit];
+    const inputs = [createTarget, createWorkspace, createPath, createTitle, createPrompt, createThinking,
+      createModel, createModelInput, createCancel, createSubmit];
     const disabled = inputs.map(input => input.disabled);
     creating = true;
     inputs.forEach(input => { input.disabled = true; });
@@ -1117,13 +1314,19 @@
     try {
       const next = await request('/api/create', {
         target, workspacePath, ...(title && { title }), ...(prompt.trim() && { prompt }),
-        ...(thinking && { thinking }), ...(validHostId(conversationId) && { conversationId })
+        ...(thinking && { thinking }), ...(model && { model }), ...(validHostId(conversationId) && { conversationId })
       });
       closeCreatePanel();
-      createTitle.value = createPrompt.value = createPath.value = createThinking.value = '';
+      createTitle.value = createPrompt.value = createPath.value = createThinking.value = createModel.value = createModelInput.value = '';
+      createModelInput.hidden = true;
       update(next.state);
-      const bound = next.state.prefs.sessions[target + ':' + next.created.sessionId]?.pairedConversationId;
-      feedback(bound ? '已创建并绑定会话' : '已创建会话');
+      const created = next.created;
+      const key = (created.target ?? target) + ':' + created.sessionId;
+      const bound = created.bound || next.state.prefs.sessions[key]?.pairedConversationId;
+      if (!conversationId && created.target && created.sessionId && !bound) {
+        addDraftPair(key);
+        feedback('已创建并预绑定，发送首条消息后自动生效');
+      } else feedback(bound ? '已创建并绑定会话' : '已创建会话');
     } catch (error) {
       feedback(!error.message || /^HTTP /.test(error.message) ? '未能确认是否已创建，请先在原窗口核对' : error.message);
     } finally {
@@ -1135,6 +1338,7 @@
 
   const onFocus = () => {
     if (state) update(state);
+    else checkDraftConversation();
     if (document.visibilityState !== 'visible' || focusInFlight) return;
     focusInFlight = refresh('focus').finally(() => { focusInFlight = undefined; });
   };
@@ -1161,10 +1365,9 @@
   };
   byId('current-only').onclick = () => {
     const currentId = currentConversation();
-    if (!currentId) return feedback('请先打开要筛选的 Antigravity 对话');
     if (!state) return;
     const { effectiveOnlyCurrent } = conversationScope(state, currentId, scopeOverrides);
-    scopeOverrides.set(currentId, !effectiveOnlyCurrent);
+    scopeOverrides.set(currentId || draftScopeKey, !effectiveOnlyCurrent);
     render();
   };
   byId('outside-approvals').onclick = showAllSessions;
@@ -1176,8 +1379,7 @@
     render();
   };
   function showAllSessions() {
-    const currentId = currentConversation();
-    if (currentId) scopeOverrides.set(currentId, false);
+    scopeOverrides.set(currentConversation() || draftScopeKey, false);
     selectedTarget = 'all';
     searchInput.value = '';
     applySearch('');
@@ -1190,6 +1392,8 @@
   });
   document.addEventListener('visibilitychange', onFocus);
   window.addEventListener('focus', onFocus);
+  restoreDraftPairs();
+  checkDraftConversation();
   setInterval(() => { if (document.visibilityState === 'visible') void readState({ background: true }); }, 5000);
   void readState();
 </script>

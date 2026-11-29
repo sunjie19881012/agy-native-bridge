@@ -54,7 +54,7 @@ function pairedSummary(snapshot, prefs, conversationId) {
   const shortLabel = multiple && label ? Array.from(label).slice(0, 8).join('') : label;
   const prefix = multiple ? '配对 ' + sessions.length + ' 个，最近 ' : '配对 ';
   return prefix + target + ' ' + reference + (shortLabel ? '「' + shortLabel + '」' : '')
-    + '。默认由协作窗口改动、自测；仅用户明确要求时本端才改代码。';
+    + '。调研、排查、代码改动与自测默认交协作窗口，本端做方案、派发与验收；仅思考输出、几行微调或用户要求时本端直接做。';
 }
 
 export function hookConversationId(input, env = process.env) {

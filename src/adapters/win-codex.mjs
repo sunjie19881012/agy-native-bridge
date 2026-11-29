@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createRolloutReader } from './win-rollout.mjs';
 import { connectPipe } from './win-pipe.mjs';
+import { readLocalCodexModels as readCodexModels } from '../shared/codex-models.mjs';
 import { stateDirectory } from '../shared/config.mjs';
 import { BridgeError } from '../shared/errors.mjs';
 import { pipePattern, uuidPattern } from '../shared/state.mjs';
@@ -105,7 +106,8 @@ export async function resolveWinBindings(config, { env = process.env, io = fs, p
 
 export class WinCodex extends DesktopCodex {
   constructor(config, {
-    env = process.env, binding, createSocket, rollout, io = fs, platform = process.platform, clock = Date.now
+    env = process.env, binding, createSocket, rollout, io = fs, platform = process.platform, clock = Date.now,
+    readLocalCodexModels = readCodexModels
   } = {}) {
     super({
       target: 'win-codex',
@@ -118,6 +120,12 @@ export class WinCodex extends DesktopCodex {
     this.clock = clock;
     this.lastHealthyEndpoint = null;
     this.unhealthyUntil = new Map();
+    const codexHome = env.CODEX_HOME || (env.USERPROFILE ? path.join(env.USERPROFILE, '.codex') : undefined);
+    this.readModelCatalog = () => readLocalCodexModels({ codexHome });
+  }
+
+  async models() {
+    return this.readModelCatalog();
   }
 
   orderCandidates(candidates, now) {

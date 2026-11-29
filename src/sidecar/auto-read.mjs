@@ -79,7 +79,7 @@ function terminalMessage(event, count, max, messages) {
   const introduction = [
     '【原会话自动读取】' + terminalLabels[event.kind] + ' · 第 ' + count + '/' + max + ' 轮',
     reference(event),
-    '请按本 Antigravity 对话中已获授权的原任务目标验收。需要继续改代码时，默认通过 bridge_send 派发给协作窗口自测；仅用户明确要求直接改动时才在本端动手。',
+    '请按本 Antigravity 对话中已获授权的原任务目标做大脑验收。需要继续排查、翻查代码或较大修改时，默认通过 bridge_send 派发给协作窗口执行并自测，不在本端铺开查改；仅思考输出、几行微调或用户明确要求时才在本端直接动手。',
     ...(count >= max
       ? ['已达连续自动跟进上限（' + max + ' 轮），已自动关闭本会话自动读取，如需继续请在侧栏重新开启。请汇报本轮结果并停止派发。']
       : ['仍有获授权的下一步时可继续推进一次，派发时请勿再次传 autoReadOnFinish。若任务已完成、需要老板决策或等待审批，请汇报并停止派发。']),
