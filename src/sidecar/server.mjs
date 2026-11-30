@@ -547,17 +547,12 @@ export async function startSidecar({
           return answer(400, { error: 'invalid_action' });
         }
         if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id' });
-        const destination = await resolveNudgeConversation(body);
-        const key = body.target + ':' + body.sessionId;
         if (body.action === 'read') {
           await markRead(body);
-          const current = preference(key);
-          if (destination.conversationId && !current.pairedConversationId && current.pairManualUnbound !== true) {
-            await updatePreference(key, prior => pairConversation(prior, destination.conversationId, clock()));
-            fillPairTitle(key, destination.conversationId);
-          }
           return answer(202, { ok: true });
         }
+        const destination = await resolveNudgeConversation(body);
+        const key = body.target + ':' + body.sessionId;
         let missingConversation = false;
         if (body.action === 'send' || body.action === 'create') {
           let pairId;

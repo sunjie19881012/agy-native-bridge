@@ -563,7 +563,7 @@ test('手动、MCP 与自动读取建立会话配对，自定义标签跨窗口�
   assert.ok(requests.includes('unavailable_chat'));
 });
 
-test('合法侧栏报到为缺少对话 ID 的发送、新建和读取建立同端与跨端配对', async t => {
+test('合法侧栏报到为缺少对话 ID 的发送和新建建立同端与跨端配对，只读不建立配对', async t => {
   const remote = '101-dsh';
   const f = await fixture(t, {}, remote, {
     env: { ANTIGRAVITY_CONVERSATION_ID: 'env_chat' },
@@ -579,16 +579,18 @@ test('合法侧栏报到为缺少对话 ID 的发送、新建和读取建立同�
   assert.equal((await checkIn('active_chat')).status, 200);
   assert.equal((await checkIn('denied_chat', { 'X-Sidecar-Token': 'invalid-fixture-token' })).status, 401);
   assert.equal((await checkIn('--invalid')).status, 200);
-  for (const [action, sessionId, host] of [['send', 'first', target], ['create', 'second', target], ['read', 'third', remote]]) {
+  for (const [action, sessionId, host] of [['send', 'first', target], ['create', 'second', remote]]) {
     assert.equal((await nudge(action, sessionId, host, {}, { 'X-Agy-Conversation-Id': 'internal_header' })).status, 202);
     assert.equal(paired(sessionId, host).pairedConversationId, 'active_chat');
   }
   await flush();
-  assert.equal(paired('third', remote).pairedConversationTitle, 'Fixture active_chat');
+  assert.equal(paired('second', remote).pairedConversationTitle, 'Fixture active_chat');
+  assert.equal((await nudge('read', 'third', remote)).status, 202);
+  assert.equal(paired('third', remote), undefined);
   await nudge('send', 'explicit', target, { conversationId: 'explicit_chat' });
   assert.equal(paired('explicit').pairedConversationId, 'explicit_chat');
   await nudge('read', 'explicit-read', target, { conversationId: 'explicit_read_chat' });
-  assert.equal(paired('explicit-read').pairedConversationId, 'explicit_read_chat');
+  assert.equal(paired('explicit-read'), undefined);
   await checkIn('next_chat');
   await nudge('read', 'first');
   assert.equal(paired('first').pairedConversationId, 'active_chat');
@@ -597,7 +599,7 @@ test('合法侧栏报到为缺少对话 ID 的发送、新建和读取建立同�
   await nudge('create', 'still-active');
   assert.equal(paired('still-active').pairedConversationId, 'next_chat');
   f.tick(1);
-  await nudge('read', 'expired');
+  await nudge('send', 'expired');
   assert.equal(paired('expired').pairedConversationId, 'env_chat');
 });
 
@@ -788,14 +790,15 @@ test('多个运行对话按活跃窗口消歧，歧义时保留跟踪，隐式�
   assert.equal(pref('already-paired').autoReadProjectId, 'paired_project');
 });
 
-test('手动解绑保护会话免于读取重绑，手动绑定、派发或开启自动读取可解除保护', async t => {
+test('只读查看不会自动绑定会话，手动绑定、派发、新建或开启自动读取可建立关联并解除解绑保护', async t => {
   const f = await fixture(t);
   const checkIn = { 'X-Agy-Conversation-Id': 'active_chat' };
   await f.request('GET', '/api/state', undefined, checkIn);
   const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
-  const nudge = action => f.request('POST', '/api/nudge', { target, sessionId: id, action, workspacePath: '/mock' }, headers);
+  const nudge = (action, extra = {}) => f.request('POST', '/api/nudge', { target, sessionId: id, action, workspacePath: '/mock', ...extra }, headers);
   await nudge('read');
-  assert.equal(autoReadPref(f).pairedConversationId, 'active_chat');
+  await nudge('read', { conversationId: 'reader_chat' });
+  assert.equal(autoReadPref(f)?.pairedConversationId, undefined);
   for (const [fields, action] of [
     [{ pairCurrent: false }, async () => f.request('POST', '/api/prefs', { target, sessionId: id, pairCurrent: true }, checkIn)],
     [{ pairedConversationId: null }, () => nudge('send')],
@@ -806,7 +809,7 @@ test('手动解绑保护会话免于读取重绑，手动绑定、派发或开�
     assert.equal(autoReadPref(f).pairedConversationId, null);
     assert.equal(autoReadPref(f).pairedConversationTitle, null);
     assert.equal(autoReadPref(f).pairManualUnbound, true);
-    await nudge('read');
+    await nudge('read', { conversationId: 'reader_chat' });
     await probe(f);
     assert.equal(autoReadPref(f).pairedConversationId, null);
     await action();
