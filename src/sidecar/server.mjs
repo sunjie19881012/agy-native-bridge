@@ -16,7 +16,7 @@ import { workspaceKey } from '../shared/state.mjs';
 import { dshTargets } from '../shared/targets.mjs';
 import { cleanPairText, pairConversation, validHostId } from '../shared/pairing.mjs';
 import { createAutoRead, enableAutoRead, findBinding, missingBinding, sendHostMessage } from './auto-read.mjs';
-import { readConversationInfo } from './conversation-title.mjs';
+import { listRunningConversations, readConversationInfo } from './conversation-title.mjs';
 import { createHeartbeat } from './heartbeat.mjs';
 import { applySamples, initialSnapshot, latestQuota, recordDispatch, watchIds } from './snapshot.mjs';
 
@@ -123,6 +123,7 @@ export async function startSidecar({
   lookupTitle,
   lookupConversation = lookupTitle ? async id => ({ title: await lookupTitle(id), createTime: null })
     : id => readConversationInfo(id, { env }),
+  lookupRunning = () => listRunningConversations({ env }),
   readDshUsage = options => readDshUsageSummary({ ...options, env }),
   remove = unlink, listen = server => server.listen({ host: '127.0.0.1', port })
 } = {}) {
@@ -193,15 +194,34 @@ export async function startSidecar({
       notifications: typeof body.notifications === 'boolean' ? body.notifications : prefs.notifications };
   }
 
+  function recentActiveConversation() {
+    const age = activeConversation ? clock() - activeConversation.at : Infinity;
+    return age >= 0 && age < activeConversationMs ? activeConversation : null;
+  }
+
   function nudgeConversation(body) {
     if (validHostId(body.conversationId)) {
       return { conversationId: body.conversationId, projectId: body.projectId, explicit: true };
     }
-    const age = activeConversation ? clock() - activeConversation.at : Infinity;
-    if (age >= 0 && age < activeConversationMs) return { conversationId: activeConversation.id, explicit: false };
+    const active = recentActiveConversation();
+    if (active) return { conversationId: active.id, projectId: active.projectId, explicit: false };
     return validHostId(env.ANTIGRAVITY_CONVERSATION_ID)
       ? { conversationId: env.ANTIGRAVITY_CONVERSATION_ID, projectId: env.ANTIGRAVITY_PROJECT_ID, explicit: false }
       : { explicit: false };
+  }
+
+  async function resolveNudgeConversation(body) {
+    if (validHostId(body.conversationId) || !['create', 'send'].includes(body.action)) return nudgeConversation(body);
+    const running = await Promise.resolve().then(() => lookupRunning()).catch(() => null);
+    const active = recentActiveConversation();
+    const selected = Array.isArray(running) && (running.length === 1 ? running[0]
+      : running.find(row => row?.conversationId === active?.id));
+    if (validHostId(selected?.conversationId)) {
+      const projectId = validHostId(selected.projectId) ? selected.projectId
+        : active?.id === selected.conversationId ? active.projectId : undefined;
+      return { conversationId: selected.conversationId, projectId, title: selected.title, explicit: false, fromRunning: true };
+    }
+    return nudgeConversation(body);
   }
   function fillPairTitle(key, conversationId) {
     if (!conversationId || closing) return;
@@ -399,7 +419,12 @@ export async function startSidecar({
       const backgroundPoll = request.method === 'GET' && url.pathname === '/api/state'
         && request.headers['x-agy-background-poll'] === '1';
       const uiConversationId = request.headers['x-agy-conversation-id'];
-      if (fromUi && !backgroundPoll && validHostId(uiConversationId)) activeConversation = { id: uiConversationId, at: clock() };
+      const uiProjectId = request.headers['x-agy-project-id'];
+      const sameConversation = activeConversation?.id === uiConversationId;
+      if (fromUi && validHostId(uiConversationId) && (!backgroundPoll || sameConversation)) {
+        const projectId = validHostId(uiProjectId) ? uiProjectId : sameConversation ? activeConversation.projectId : undefined;
+        activeConversation = { id: uiConversationId, projectId, at: clock() };
+      }
       if (request.method === 'GET' && url.pathname === '/api/state') return answer(200, view());
       if (request.method === 'GET' && url.pathname === '/api/projects') {
         const target = url.searchParams.get('target');
@@ -522,7 +547,7 @@ export async function startSidecar({
           return answer(400, { error: 'invalid_action' });
         }
         if (invalidHostIds(body)) return answer(400, { error: 'invalid_host_id' });
-        const destination = nudgeConversation(body);
+        const destination = await resolveNudgeConversation(body);
         const key = body.target + ':' + body.sessionId;
         if (body.action === 'read') {
           await markRead(body);
@@ -536,13 +561,15 @@ export async function startSidecar({
         let missingConversation = false;
         if (body.action === 'send' || body.action === 'create') {
           let pairId;
+          let pairTitle;
           await updatePreference(key, prior => {
             const paired = validHostId(prior.pairedConversationId);
             let recipient = destination;
             if (!destination.explicit && paired) {
               recipient = {
                 conversationId: prior.pairedConversationId,
-                projectId: prior.lastDispatchConversationId === prior.pairedConversationId ? prior.lastDispatchProjectId : undefined
+                projectId: prior.lastDispatchConversationId === prior.pairedConversationId && validHostId(prior.lastDispatchProjectId)
+                  ? prior.lastDispatchProjectId : destination.conversationId === prior.pairedConversationId ? destination.projectId : undefined
               };
             } else if (!destination.explicit && prior.autoRead === true && validHostId(prior.autoReadConversationId)) {
               recipient = { conversationId: prior.autoReadConversationId, projectId: prior.autoReadProjectId };
@@ -550,14 +577,17 @@ export async function startSidecar({
             if (destination.explicit || !paired) pairId = recipient.conversationId;
             let next = pairId ? { ...prior, lastDispatchConversationId: pairId,
               lastDispatchProjectId: validHostId(recipient.projectId) ? recipient.projectId : null } : prior;
-            if (body.action === 'send' && body.autoReadOnFinish === true && !prior.autoRead && !prior.autoReadLimitReached) {
+            if (body.autoReadOnFinish === true && !prior.autoRead && !prior.autoReadLimitReached) {
               const binding = findBinding(recipient, next, env);
               missingConversation = !binding;
               next = binding ? enableAutoRead(next, binding) : { ...next, autoReadError: missingBinding };
             }
-            return pairId ? pairConversation(next, pairId, clock()) : next;
+            if (!pairId) return next;
+            pairTitle = cleanPairText(recipient.title, 80);
+            const pairedPreference = pairConversation(next, pairId, clock());
+            return pairTitle ? { ...pairedPreference, pairedConversationTitle: pairTitle } : pairedPreference;
           });
-          if (pairId) fillPairTitle(key, pairId);
+          if (pairId && !pairTitle) fillPairTitle(key, pairId);
         }
         if (body.action === 'send' || (body.action === 'create' && body.tracking === true)) {
           await commit(recordDispatch(state, body, clock()));

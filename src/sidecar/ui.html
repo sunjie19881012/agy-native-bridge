@@ -494,6 +494,8 @@
     if (validHostId(conversationId)) {
       headers['X-Agy-Conversation-Id'] = conversationId;
     }
+    const projectId = window.sidecar?.projectId;
+    if (validHostId(projectId)) headers['X-Agy-Project-Id'] = projectId;
     const options = { headers, redirect: 'error', cache: 'no-store' };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';

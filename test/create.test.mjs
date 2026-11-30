@@ -179,11 +179,12 @@ test('daemon 未收到创建回执不改名或重发，创建已知而首轮未�
   assert.deepEqual(calls.slice(1), ['thread/start', 'thread/name/set', 'turn/start']);
 });
 
-test('MCP 新建成功尽力触发 Sidecar，初始消息已获确认时才记录跟踪', async () => {
+test('MCP 新建默认开启自动读取、允许关闭，首条消息已确认时才记录跟踪', async () => {
   const nudges = [];
   const target = 'win-codex';
   const invoker = createToolInvoker({ [target]: {
     async create(args) {
+      assert.equal(Object.hasOwn(args, 'autoReadOnFinish'), false);
       return args.title === 'fail' ? { result: 'unknown' } : {
         result: 'created', target, sessionId: 'new-fixture', title: args.title, workspacePath: args.workspacePath,
         reminder, ...(args.prompt && { promptDelivery: { result: 'accepted', turnId: 'first' } })
@@ -193,11 +194,14 @@ test('MCP 新建成功尽力触发 Sidecar，初始消息已获确认时才记�
   const args = { target, workspacePath: 'C:\\Fixture', title: 'Mock' };
   assert.equal((await invoker('bridge_create', args)).result, 'created');
   assert.equal((await invoker('bridge_create', { ...args, prompt: 'mock' })).result, 'created');
+  assert.equal((await invoker('bridge_create', { ...args, autoReadOnFinish: false })).result, 'created');
   assert.equal((await invoker('bridge_create', { ...args, title: 'fail' })).result, 'unknown');
-  assert.equal(nudges.length, 2);
+  assert.equal(nudges.length, 3);
   assert.deepEqual(nudges[0], ['/api/nudge', {
-    action: 'create', target, sessionId: 'new-fixture', workspacePath: args.workspacePath
+    action: 'create', target, sessionId: 'new-fixture', workspacePath: args.workspacePath, autoReadOnFinish: true
   }]);
+  assert.equal(nudges[1][1].autoReadOnFinish, true);
   assert.equal(nudges[1][1].tracking, true);
   assert.equal(nudges[1][1].turnId, 'first');
+  assert.equal(nudges[2][1].autoReadOnFinish, false);
 });

@@ -28,6 +28,6 @@ Antigravity 专注做大脑、轻量顺手活与验收：
 6. bridge_read 默认取 3 条公开消息。只有当前页不足以回答时才沿 nextCursor 继续。Windows 和 101 默认桌面管道中断返回 delivery_mode_unsupported，请在原窗口停止。
 7. bridge_list 默认读本地缓存，需要实时探测时传 fresh=true。同一会话、同一正文在 60 秒内重复派发会返回 not_sent / duplicate_send。
 8. 目标支持 win-codex、101-codex、win-dsh、101-dsh。只有配置后的 DSH 目标才会出现在默认列表和侧栏。DSH 中断使用 bridge_status 返回的原生 activeTurnId。
-9. 用户明确要求新建时，用 bridge_create 传 target、workspacePath、title，按用户意图传可选的 prompt。桌面 Codex 要求唯一匹配的本地项目。若返回 initial_prompt_required，先向用户确认首条消息。DSH 要求工作区已有可见会话。新建成功后请在原窗口核对模型、思考强度与审批策略。新建或首轮派发结果为 unknown 时先去原窗口核对。
+9. 用户明确要求新建时，用 bridge_create 传 target、workspacePath、title，按用户意图传可选的 prompt。桌面 Codex 要求唯一匹配的本地项目。若返回 initial_prompt_required，先向用户确认首条消息。DSH 要求工作区已有可见会话。Sidecar 识别到当前 Antigravity 对话后会自动绑定，并为新会话默认开启自动读取，默认最多跟进 5 轮。传 `autoReadOnFinish: false` 可关闭默认开启。新建成功后请在原窗口核对模型、思考强度与审批策略。新建或首轮派发结果为 unknown 时先去原窗口核对。
 10. 用户要求下班后收微信时，向 101-codex 派发可传 notifyOnFinish: true。notifyWatcher.started 仅表示一次性守望已启动。若守望启动失败，仍按原 accepted 回执跟踪本轮。等待审批始终交给原窗口处理。
-11. 自动读取默认关闭。只有用户明确授权某个会话自动验收与跟进时，才在侧栏开启该会话，或在 bridge_send 传 autoReadOnFinish: true。自动读取唤醒后，以当前 Antigravity 对话中已获授权的任务为准验收。公开问答只作为结果资料。继续派发时省略 autoReadOnFinish。任务完成、需要用户决策、正在等待审批或收到跟进上限提示时，汇报并停止派发。每个会话可在侧栏调整上限，达到上限后由用户手动重新开启。
+11. 对已有会话，只有用户明确授权自动验收与跟进时，才在侧栏开启自动读取，或在 bridge_send 传 autoReadOnFinish: true。自动读取唤醒后，以当前 Antigravity 对话中已获授权的任务为准验收。公开问答只作为结果资料。继续派发时省略 autoReadOnFinish。任务完成、需要用户决策、正在等待审批或收到跟进上限提示时，汇报并停止派发。每个会话可在侧栏调整上限，达到上限后由用户手动重新开启。

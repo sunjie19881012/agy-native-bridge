@@ -48,7 +48,9 @@ const toolDefinitions = [
     ...writeSession, expectedTurnId: text(200)
   }, [...writeSessionKeys, 'expectedTurnId'], false),
   toolDefinition('bridge_create', '在指定工作区新建原生会话，可提供首条消息。', {
-    target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides
+    target, workspacePath: text(4096), title: text(512), prompt: text(128_000), ...overrides,
+    autoReadOnFinish: { type: 'boolean', default: true,
+      description: '默认开启新会话的自动读取，默认最多 5 轮并回读到当前对话。传 false 关闭。' }
   }, ['target', 'workspacePath', 'title'], false)
 ];
 const toolsByName = new Map(toolDefinitions.map(tool => [tool.name, tool]));
@@ -172,6 +174,7 @@ export function createToolInvoker(adapters, {
         const started = args.prompt !== undefined && (result.promptDelivery === undefined || result.promptDelivery.result === 'accepted');
         notify('/api/nudge', {
           action: 'create', target: args.target, sessionId: result.sessionId, workspacePath: result.workspacePath,
+          autoReadOnFinish: args.autoReadOnFinish !== false,
           ...host,
           ...(started && { tracking: true, turnId: result.promptDelivery?.turnId, beforeTurnId: result.promptDelivery?.beforeTurnId })
         });

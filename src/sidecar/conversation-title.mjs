@@ -12,30 +12,52 @@ function parseCreateTime(value) {
   return Number.isFinite(time) ? time : null;
 }
 
-export async function readConversationInfo(conversationId, { env = process.env, fetch = globalThis.fetch } = {}) {
+async function queryConversations(method, body, { env = process.env, fetch = globalThis.fetch } = {}) {
   const { ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: csrf } = env;
-  if (!address || !csrf || !validHostId(conversationId)) return null;
+  if (!address || !csrf) return null;
   try {
     const base = new URL('http://' + address);
     if (!['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname)
         || base.username || base.password || base.pathname !== '/' || base.hash || base.search) return null;
-    const response = await fetch(new URL('/product.v1.ConversationService/GetConversation', base), {
+    const response = await fetch(new URL('/product.v1.ConversationService/' + method, base), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
       headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': csrf },
-      body: JSON.stringify({ conversationId })
+      body: JSON.stringify(body)
     });
     if (!response.ok) return null;
-    const payload = await response.json();
-    const conversation = payload?.conversation ?? payload;
-    const clean = value => cleanPairText(typeof value === 'string' ? value.replaceAll(csrf, '[已遮盖]') : value, 80);
-    if (!conversation || typeof conversation !== 'object' || Array.isArray(conversation)) return null;
-    return {
-      title: clean(conversation.annotations?.title) ?? clean(conversation.state?.summary),
-      createTime: parseCreateTime(conversation.metadata?.createTime)
-    };
+    return { payload: await response.json(), csrf };
   } catch { return null; }
+}
+
+function titleOf(conversation, csrf) {
+  const clean = value => cleanPairText(typeof value === 'string' ? value.replaceAll(csrf, '[已遮盖]') : value, 80);
+  return clean(conversation.annotations?.title) ?? clean(conversation.state?.summary) ?? clean(conversation.title);
+}
+
+export async function readConversationInfo(conversationId, options) {
+  if (!validHostId(conversationId)) return null;
+  const result = await queryConversations('GetConversation', { conversationId }, options);
+  const conversation = result?.payload?.conversation ?? result?.payload;
+  if (!conversation || typeof conversation !== 'object' || Array.isArray(conversation)) return null;
+  return { title: titleOf(conversation, result.csrf), createTime: parseCreateTime(conversation.metadata?.createTime) };
 }
 
 export async function readConversationTitle(conversationId, options) {
   return (await readConversationInfo(conversationId, options))?.title ?? null;
+}
+
+export async function listRunningConversations(options) {
+  const result = await queryConversations('ListConversations', { pageSize: 20, includeArchived: false }, options);
+  const conversations = result?.payload?.conversations;
+  if (!Array.isArray(conversations)) return null;
+  const running = [];
+  for (const conversation of conversations) {
+    if (conversation?.state?.runState !== 'RUN_STATE_RUNNING') continue;
+    const { metadata, state } = conversation;
+    const conversationId = [conversation.conversationId, conversation.id, metadata?.conversationId, metadata?.id].find(validHostId);
+    if (!conversationId || conversationId === result.csrf) return null;
+    const projectId = [conversation.projectId, metadata?.projectId, state.projectId].find(id => id !== result.csrf && validHostId(id));
+    running.push({ conversationId, projectId, title: titleOf(conversation, result.csrf) });
+  }
+  return running;
 }

@@ -181,9 +181,9 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 - **行为**：先实探确认目标真实 `cwd` 匹配 `expectedWorkspace`（不符返回 `not_sent`），且当前 `state === 'active'`、`activeTurnId === expectedTurnId`。桌面 Codex 返回 `delivery_mode_unsupported`。显式 B 路 `daemon` 和已配置的 DSH 分别使用原生轮次 ID 和执行 ID 做条件中断。
 
 #### 6. `bridge_create`（写操作）
-- **输入**：`{ target, workspacePath, title, prompt?, thinking?, model? }`
+- **输入**：`{ target, workspacePath, title, prompt?, thinking?, model?, autoReadOnFinish? }`
 - **行为**：桌面 Codex 先用 `list_projects` 唯一匹配归一化的本地项目，再调用 `create_thread`。没有唯一匹配返回 `not_sent`。如果原生工具声明必需首条消息但未提供 `prompt`，返回 `not_sent / initial_prompt_required`。仅在显式提供且原生工具支持时下传 `thinking`、`model`。101 显式 daemon 使用 `thread/start`。DSH 在同工作区定位现有会话后调用 `create`，校验 `hostId`、`workspacePath`、`nativeTaskId`、`independent`。
-- **回执**：`{ result: 'created', target, sessionId, workspacePath, title, reminder }`。`reminder` 为「请在原窗口核对新会话的模型、思考强度与审批策略。」显式 daemon 和 DSH 可返回独立的首轮派发回执。创建回执不明时去原窗口核对，不自动重试。创建成功后尽力通知 Sidecar。
+- **回执**：`{ result: 'created', target, sessionId, workspacePath, title, reminder }`。`reminder` 为「请在原窗口核对新会话的模型、思考强度与审批策略。」显式 daemon 和 DSH 可返回独立的首轮派发回执。创建回执不明时去原窗口核对，不自动重试。创建成功后尽力通知 Sidecar。识别到当前 Antigravity 对话时自动绑定并开启自动读取，默认最多跟进 5 轮。传 `autoReadOnFinish: false` 可关闭默认开启。
 
 ---
 
@@ -239,7 +239,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 ### 阶段 3（P3）：微信提醒、DSH、新建会话、多机配置与 Markdown
 - **交付范围**：`scripts/101-turn-watcher.mjs`、`src/adapters/dsh.mjs`、四端 `bridge_create`、`configs/config.example.json` 和 `docs/MULTI-MACHINE.md`。侧栏「最近一轮」用 DOM 渲染 Markdown，原始 HTML 按文字显示，仅 HTTP(S) 链接可点击，MCP 公开问答结构保持一致。
 - **离线验收**：覆盖守望状态跃迁、超时、密钥脱敏与启动失败降级，DSH 认证、四端新建、未配置静默、写入回执不明和 Markdown 的常见语法及 XSS 防护。
-- **按会话自动读取**：默认关闭。侧栏开启时依次使用当前 Antigravity 对话 ID、最近派发记录、Sidecar 环境变量。缺少有效对话时返回 400。绑定只用于对应会话，未隐藏的启用会话纳入心跳监控。会话跃迁到完成、失败或中断后，Sidecar 按轮次读取脱敏的公开问答，构建不超过 4,000 字符的消息，并异步调用宿主 `agentapi send-message`（30 秒超时）。消息包含目标、会话 ID、标题、预期工作区、轮次 ID 和计数。Antigravity 按已获授权的原任务验收，遇到完成、审批或需用户决策时停止派发。
+- **按会话自动读取**：已有会话默认关闭，MCP `bridge_create` 新建并绑定的会话默认开启，支持显式关闭。侧栏开启时依次使用当前 Antigravity 对话 ID、最近派发记录、Sidecar 环境变量。缺少有效对话时返回 400。绑定只用于对应会话，未隐藏的启用会话纳入心跳监控。会话跃迁到完成、失败或中断后，Sidecar 按轮次读取脱敏的公开问答，构建不超过 4,000 字符的消息，并异步调用宿主 `agentapi send-message`（30 秒超时）。消息包含目标、会话 ID、标题、预期工作区、轮次 ID 和计数。Antigravity 按已获授权的原任务验收，遇到完成、审批或需用户决策时停止派发。
 - **去重和上限**：终态推送按 `turnId` 去重，间隔不少于 30 秒。等待审批时每轮只推送一次提醒，正文读取和轮次计数均跳过。上限取会话 `prefs.sessions[key].autoReadLimit`，其次取 `config.sidecar.maxAutoReads`，默认 5，范围 1 到 20。控件只在开启后出现。最后一轮提示停止派发并将开关关闭、落盘。手动重新开启时归零，保留已推送轮次记录。原生读取或宿主调用失败在卡片显示简要错误，心跳继续运行。
 
 ### 阶段 4（P4）：101 本地双会话自动接力脚本 + 平台分工收口

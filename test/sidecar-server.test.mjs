@@ -7,7 +7,7 @@ import path from 'node:path';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
 import { sendHostMessage } from '../src/sidecar/auto-read.mjs';
-import { readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
+import { listRunningConversations, readConversationInfo, readConversationTitle } from '../src/sidecar/conversation-title.mjs';
 import { recentUnreadMs } from '../src/sidecar/heartbeat.mjs';
 import { startSidecar } from '../src/sidecar/server.mjs';
 
@@ -39,7 +39,8 @@ function endpointRequest(app, method, route, value, headers = {}) {
 }
 
 async function fixture(t, saved = {}, configuredDsh, {
-  env = {}, sendMessage, readPage, sidecar, lookupTitle, lookupConversation, readDshUsage = async () => null, adapterMethods = {}
+  env = {}, sendMessage, readPage, sidecar, lookupTitle, lookupConversation, lookupRunning,
+  readDshUsage = async () => null, adapterMethods = {}
 } = {}) {
   const initialAt = 1_761_000_000_000;
   let now = initialAt;
@@ -70,7 +71,7 @@ async function fixture(t, saved = {}, configuredDsh, {
   const app = await startSidecar({
     port: process.platform === 'win32' ? 41112 : 0, uiToken, clock: () => now, env,
     config: { workspaces: { [target]: { fixed: '/fixture' } }, sidecar },
-    lookupTitle, lookupConversation, readDshUsage,
+    lookupTitle, lookupConversation, lookupRunning, readDshUsage,
     async sendMessage(...args) { wakes.push(args); await sendMessage?.(...args); },
     adapters: { [target]: { heartbeat: heartbeat(target), read: async (...args) => {
       reads.push(args);
@@ -658,7 +659,7 @@ test('未配对会话重新派发时优先恢复已授权的自动读取对话',
   }
 });
 
-test('后台状态轮询不抢占或续期活跃对话，前台状态和偏好请求仍可报到', async t => {
+test('其他窗口的后台状态轮询不抢占或续期活跃对话，前台状态和偏好请求仍可报到', async t => {
   const f = await fixture(t, {}, undefined, { env: { ANTIGRAVITY_CONVERSATION_ID: 'env_chat' } });
   const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
   const checkIn = (conversationId, extra = {}) =>
@@ -681,6 +682,110 @@ test('后台状态轮询不抢占或续期活跃对话，前台状态和偏好�
     { 'X-Agy-Conversation-Id': 'chat_c', ...background });
   assert.equal(preferences.status, 200);
   await checkPair('after-preferences', 'chat_c');
+});
+
+test('同一活跃窗口的后台轮询超过十分钟仍可续期，其他窗口不能覆盖对话或项目', async t => {
+  const f = await fixture(t, {}, undefined, { env: { ANTIGRAVITY_CONVERSATION_ID: 'env_chat' } });
+  const checkIn = (id, headers) => f.request('GET', '/api/state', undefined, { 'X-Agy-Conversation-Id': id, ...headers });
+  const background = { 'X-Agy-Background-Poll': '1' };
+  await checkIn('chat_a');
+  for (let index = 0; index < 4; index++) {
+    f.tick(4 * 60_000);
+    await checkIn('chat_a', { ...background, ...(index === 0 && { 'X-Agy-Project-Id': 'project_a' }) });
+    await checkIn('chat_b', { ...background, 'X-Agy-Project-Id': 'project_b' });
+  }
+  const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
+  const created = await f.request('POST', '/api/nudge', { action: 'create', target, sessionId: 'new-fixture',
+    autoReadOnFinish: true }, headers);
+  assert.equal(created.status, 202);
+  const pair = f.files.get('prefs.json').sessions[target + ':new-fixture'];
+  assert.equal(pair.pairedConversationId, 'chat_a');
+  assert.equal(pair.autoReadConversationId, 'chat_a');
+  assert.equal(pair.autoReadProjectId, 'project_a');
+});
+
+test('MCP 新建在侧栏报到过期后从唯一运行对话绑定并默认回读首轮', async t => {
+  let lookupCount = 0;
+  const remote = 'win-codex';
+  const f = await fixture(t, {}, undefined, {
+    lookupRunning: async () => {
+      lookupCount++;
+      return [{ conversationId: 'running_chat', projectId: 'running_project', title: '  Fixture title  ' }];
+    },
+    adapterMethods: { [remote]: { read: async () => ({
+      messages: [{ role: 'assistant', turnId: 'first-turn', text: 'Fixture completed result' }]
+    }) } }
+  });
+  const internal = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
+  const session = { target: remote, sessionId: 'new-fixture', workspacePath: 'C:\\Mock', state: 'active',
+    latestTurn: { id: 'first-turn', status: 'inProgress' } };
+  f.extraSessions.push(session);
+  await f.request('GET', '/api/state', undefined, { 'X-Agy-Conversation-Id': 'stale_chat', 'X-Agy-Project-Id': 'stale_project' });
+  f.tick(12 * 60_000);
+  const newSession = body => f.request('POST', '/api/nudge', { action: 'create', target: remote,
+    sessionId: 'new-fixture', workspacePath: 'C:\\Mock', autoReadOnFinish: true, ...body }, internal);
+  assert.equal((await newSession({ tracking: true, turnId: 'first-turn' })).status, 202);
+  const prefs = id => f.files.get('prefs.json').sessions[remote + ':' + id];
+  const binding = prefs('new-fixture');
+  assert.deepEqual([binding.pairedConversationId, binding.pairedConversationTitle, binding.lastDispatchProjectId],
+    ['running_chat', 'Fixture title', 'running_project']);
+  assert.deepEqual([binding.autoRead, binding.autoReadConversationId, binding.autoReadProjectId, binding.autoReadCount],
+    [true, 'running_chat', 'running_project', 0]);
+  const snapshot = (await f.request('GET', '/api/state')).body;
+  assert.equal(snapshot.maxAutoReads, 5);
+  assert.equal(snapshot.targets[remote].sessions.find(row => row.sessionId === 'new-fixture').tracking.turnId, 'first-turn');
+  await probe(f);
+  session.state = 'idle';
+  session.latestTurn = { id: 'first-turn', status: 'completed' };
+  await probe(f);
+  await flush();
+  assert.equal(f.wakes.length, 1);
+  assert.equal(f.wakes[0][0], 'running_chat');
+  assert.match(f.wakes[0][1], /第 1\/5 轮/);
+  assert.match(f.wakes[0][1], /Fixture completed result/);
+  assert.deepEqual(f.wakes[0][2], { projectId: 'running_project' });
+
+  assert.equal((await newSession({ sessionId: 'opt-out', autoReadOnFinish: false })).status, 202);
+  assert.equal(prefs('opt-out').pairedConversationId, 'running_chat');
+  assert.equal(prefs('opt-out').autoRead, undefined);
+  assert.equal((await newSession({ sessionId: 'explicit', conversationId: 'explicit_chat', projectId: 'explicit_project' })).status, 202);
+  assert.equal(prefs('explicit').autoReadConversationId, 'explicit_chat');
+  assert.equal(prefs('explicit').autoReadProjectId, 'explicit_project');
+  assert.equal(lookupCount, 2);
+});
+
+test('多个运行对话按活跃窗口消歧，歧义时保留跟踪，隐式派发沿用已有绑定', async t => {
+  let running = [
+    { conversationId: 'other_chat', projectId: 'other_project', title: 'Other' },
+    { conversationId: 'active_chat', projectId: 'active_project', title: 'Active' }
+  ];
+  const f = await fixture(t, { 'prefs.json': { sessions: {
+    [target + ':already-paired']: { pairedConversationId: 'paired_chat', lastDispatchConversationId: 'paired_chat',
+      lastDispatchProjectId: 'paired_project' }
+  } } }, undefined, { lookupRunning: async () => running });
+  const headers = { 'X-Bridge-Token': f.files.get(runtimeName).nudgeToken };
+  const notify = (sessionId, fields) => f.request('POST', '/api/nudge', { target, sessionId, action: 'create',
+    workspacePath: '/mock', autoReadOnFinish: true, ...fields }, headers);
+  const pref = id => f.files.get('prefs.json').sessions[target + ':' + id];
+  await f.request('GET', '/api/state', undefined, { 'X-Agy-Conversation-Id': 'active_chat', 'X-Agy-Project-Id': 'header_project' });
+  await f.request('GET', '/api/state', undefined, { 'X-Agy-Conversation-Id': 'other_chat', 'X-Agy-Background-Poll': '1' });
+  assert.equal((await notify('matched')).status, 202);
+  assert.deepEqual([pref('matched').pairedConversationId, pref('matched').pairedConversationTitle, pref('matched').autoReadProjectId],
+    ['active_chat', 'Active', 'active_project']);
+  f.tick(10 * 60_000);
+  const ambiguous = await notify('ambiguous', { tracking: true, turnId: 'known-turn' });
+  assert.equal(ambiguous.status, 400);
+  assert.equal(ambiguous.body.error, 'missing_conversation_id');
+  assert.equal(pref('ambiguous').pairedConversationId, undefined);
+  assert.equal(pref('ambiguous').autoReadError, ambiguous.body.message);
+  const row = f.files.get('state.json').targets[target].sessions.find(session => session.sessionId === 'ambiguous');
+  assert.equal(row.tracking.turnId, 'known-turn');
+
+  running = running.slice(0, 1);
+  assert.equal((await notify('already-paired', { action: 'send' })).status, 202);
+  assert.equal(pref('already-paired').pairedConversationId, 'paired_chat');
+  assert.equal(pref('already-paired').autoReadConversationId, 'paired_chat');
+  assert.equal(pref('already-paired').autoReadProjectId, 'paired_project');
 });
 
 test('手动解绑保护会话免于读取重绑，手动绑定、派发或开启自动读取可解除保护', async t => {
@@ -790,6 +895,40 @@ test('ConversationService 返回脱敏标题和毫秒创建时间，也接受缺
   assert.deepEqual(await query({ metadata: { createTime: proto } }), { title: null, createTime: millis });
   assert.deepEqual(await query({ metadata: { createTime: 'invalid' } }), { title: null, createTime: null });
   assert.equal(await readConversationInfo('fixture_chat', { env, fetch: async () => new Response(null, { status: 404 }) }), null);
+});
+
+test('ListConversations 只读查询仅保留运行中的对话，脱敏，并在异常时静默降级', async () => {
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4555', ANTIGRAVITY_CSRF_TOKEN: 'fixture-csrf' };
+  const query = payload => listRunningConversations({ env, fetch: async (url, options) => {
+    assert.equal(url.href, 'http://127.0.0.1:4555/product.v1.ConversationService/ListConversations');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.signal.aborted, false);
+    assert.equal(options.headers['Connect-Protocol-Version'], '1');
+    assert.equal(options.headers['x-antigravity-csrf-token'], env.ANTIGRAVITY_CSRF_TOKEN);
+    assert.deepEqual(JSON.parse(options.body), { pageSize: 20, includeArchived: false });
+    return Response.json(payload);
+  } });
+  const running = { runState: 'RUN_STATE_RUNNING' };
+  assert.deepEqual(await query({ conversations: [
+    { conversationId: 'active_chat', projectId: 'active_project', state: running, annotations: { title: '标题 fixture-csrf' } },
+    { metadata: { id: 'nested_chat', projectId: 'nested_project' }, state: { ...running, summary: '备用标题' } },
+    { conversationId: 'idle_chat', state: { runState: 'RUN_STATE_IDLE' } },
+    { conversationId: 'missing_state' }
+  ] }), [
+    { conversationId: 'active_chat', projectId: 'active_project', title: '标题 [已遮盖]' },
+    { conversationId: 'nested_chat', projectId: 'nested_project', title: '备用标题' }
+  ]);
+  assert.deepEqual(await query({ conversations: [] }), []);
+  assert.equal(await query({}), null);
+  assert.equal(await query({ conversations: [{ conversationId: '--invalid', state: running }] }), null);
+  assert.equal(await listRunningConversations({ env, fetch: async () => new Response(null, { status: 404 }) }), null);
+  assert.equal(await listRunningConversations({ env, fetch: async () => { throw new Error('fixture lookup failed'); } }), null);
+  let requests = 0;
+  const fetch = async () => { requests++; };
+  assert.equal(await listRunningConversations({ env: {}, fetch }), null);
+  assert.equal(await listRunningConversations({ env: { ...env, ANTIGRAVITY_LS_ADDRESS: 'example.invalid:4555' }, fetch }), null);
+  assert.equal(requests, 0);
 });
 
 test('草稿落盘校验时间和目标，拒绝已有对话及已被其他对话绑定的会话', async t => {
@@ -938,7 +1077,7 @@ function testNode(tag) {
 }
 
 async function panelFixture(snapshot, conversationId, { systemDark = false, cachedTheme, saveTheme = async () => true,
-  summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '' } = {}) {
+  summary, clipboard, focused = true, now = Date.now, createRoute, prefsRoute, savedDrafts, locationSearch = '', projectId } = {}) {
   const html = readFileSync(new URL('../src/sidecar/ui.html', import.meta.url), 'utf8');
   const ids = ['sync-status', 'synced', 'usage', 'refresh', 'pause', 'notifications', 'theme-toggle', 'current-only',
     'target-tabs', 'outside-approvals', 'feedback', 'targets', 'search', 'clear-search', 'new-session', 'create-panel',
@@ -961,6 +1100,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
     matchMedia: () => media,
     sidecar: {
       conversationId,
+      projectId,
       fetch: async (route, options) => {
         requests.push([route, options]);
         if (createRoute && (route === '/api/create' || route.startsWith('/api/projects?'))) return createRoute(route, options);
@@ -1000,6 +1140,7 @@ async function panelFixture(snapshot, conversationId, { systemDark = false, cach
     theme: () => document.documentElement.dataset.theme,
     savedDrafts: () => JSON.parse(sessionStorage.get(draftStorageKey) ?? '[]'),
     setConversation(id) { window.sidecar.conversationId = id; },
+    setProject(id) { window.sidecar.projectId = id; },
     setFocused(value) { focused = value; },
     setSystemDark(dark) { media.matches = dark; media.change?.(); },
     update(next = snapshot) { snapshot = next; update(snapshot); },
@@ -1601,17 +1742,22 @@ test('新建面板联动模型和思考强度，可手动输入，默认值省�
   assert.deepEqual([model.value, thinking.value, custom.value, custom.hidden], ['', '', '', true]);
 });
 
-test('侧栏每种请求附上合法的当前对话，切窗即时更新，非法 ID 省略', async () => {
+test('侧栏每种请求附上合法的当前对话和项目，切窗即时更新，非法 ID 省略', async () => {
   const snapshot = { maxAutoReads: 5, prefs: { sessions: {} }, targets: {} };
-  const f = await panelFixture(snapshot, 'first_chat');
+  const f = await panelFixture(snapshot, 'first_chat', { projectId: 'first_project' });
   assert.equal(f.requests[0][1].headers['X-Agy-Conversation-Id'], 'first_chat');
+  assert.equal(f.requests[0][1].headers['X-Agy-Project-Id'], 'first_project');
+  f.setProject('second_project');
   f.switchConversation('second-chat');
   await f.request('/api/refresh?reason=focus', {});
   await f.request('/api/summary?target=' + target + '&sessionId=' + id);
   assert.ok(f.requests.slice(1).every(([, options]) => options.headers['X-Agy-Conversation-Id'] === 'second-chat'));
+  assert.ok(f.requests.slice(1).every(([, options]) => options.headers['X-Agy-Project-Id'] === 'second_project'));
   f.switchConversation('--invalid');
+  f.setProject('--invalid');
   await f.request('/api/prefs', { paused: true });
   assert.equal(Object.hasOwn(f.requests.at(-1)[1].headers, 'X-Agy-Conversation-Id'), false);
+  assert.equal(Object.hasOwn(f.requests.at(-1)[1].headers, 'X-Agy-Project-Id'), false);
 });
 
 test('侧栏只给非聚焦窗口的 5 秒状态轮询添加后台请求头', async () => {
