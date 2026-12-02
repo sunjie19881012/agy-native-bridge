@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>原生会话</title>
+<title>AGY指挥中心</title>
 <script id="theme-startup">
   try {
     const savedTheme = window.localStorage.getItem('agy-native-bridge.theme');
@@ -228,7 +228,7 @@
             <rect x="3" y="13" width="8" height="8" rx="2.2" fill="url(#nbBridgeHeaderGrad)"/>
           </svg>
         </span>
-        <h1>原生会话</h1>
+        <h1>AGY指挥中心</h1>
         <span id="sync-status" class="sync-status is-pending"><span class="sync-dot" aria-hidden="true"></span><span id="synced">待同步</span></span>
       </div>
       <div class="usage" id="usage" aria-label="Codex 剩余额度"></div>
@@ -733,13 +733,13 @@
     const limit = preference.autoReadLimit ?? state.maxAutoReads;
     const rounds = (preference.autoReadCount ?? 0) + '/' + limit;
     const controls = el('span', 'auto-read-controls');
-    const toggle = button(enabled ? '自动 ' + rounds : '自动读取', () => {
+    const toggle = button(enabled ? '自动 ' + rounds : '全自动', () => {
       const conversationId = currentConversation();
       if (!enabled && !conversationId) return feedback('新对话发送首条消息后即可开启自动读取');
       const projectId = window.sidecar?.projectId ?? '';
       void change({ autoRead: !enabled, ...(!enabled && { conversationId, projectId }) });
     }, enabled);
-    toggle.setAttribute('aria-label', enabled ? '自动读取 ' + rounds : '自动读取');
+    toggle.setAttribute('aria-label', enabled ? '自动读取 ' + rounds : '全自动');
     if (preference.autoReadConversationId) toggle.title = '绑定对话 ' + preference.autoReadConversationId.slice(0, 8);
     controls.append(toggle);
     if (enabled) {
@@ -802,8 +802,8 @@
     const primary = el('div', 'actions-main');
     const secondary = el('div', 'actions-end');
     const change = values => setPrefs({ target: row.target, sessionId: row.sessionId, ...values });
-    primary.append(button(summaries.has(key) ? '收起内容' : '读取会话', () => toggleSummary(row, key), summaries.has(key)),
-      copyButton(row, '复制引用'), autoReadControls(pref, change));
+    primary.append(button(summaries.has(key) ? '收起内容' : '读会话', () => toggleSummary(row, key), summaries.has(key)),
+      copyButton(row, '引用'), autoReadControls(pref, change));
     const star = button(pref.starred ? '★' : '☆', () => change({ starred: !pref.starred }), !!pref.starred);
     star.className = 'icon-button star-button';
     star.title = pref.starred ? '取消星标' : '星标';

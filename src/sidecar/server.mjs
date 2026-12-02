@@ -64,7 +64,7 @@ function notifyWindows(events) {
     'Add-Type -AssemblyName System.Windows.Forms, System.Drawing',
     '$notice=[System.Windows.Forms.NotifyIcon]::new()',
     'try { $notice.Icon=[System.Drawing.SystemIcons]::Information; $notice.Visible=$true',
-    '$notice.ShowBalloonTip(4500, "原生会话", $env:AGY_BRIDGE_NOTIFICATION, "Info")',
+    '$notice.ShowBalloonTip(4500, "AGY指挥中心", $env:AGY_BRIDGE_NOTIFICATION, "Info")',
     'Start-Sleep -Seconds 5 } finally { $notice.Dispose() }'
   ].join('; ');
   const child = spawn('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',

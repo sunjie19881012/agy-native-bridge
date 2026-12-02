@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const name = 'agy-native-bridge';
+const displayName = 'AGY指挥中心';
 const source = fileURLToPath(new URL('../', import.meta.url));
 const files = ['plugin.json', 'README.md', 'package.json', 'package-lock.json', 'logo.svg', 'mcp_config.json', 'hooks.json',
   'scripts/doctor.ps1', 'scripts/101-turn-watcher.mjs', 'scripts/101-local-relay.mjs', 'bin/install.mjs'];
@@ -58,7 +59,7 @@ async function requireDedicatedDirectory(directory) {
     try { if (JSON.parse(await readFile(manifestFile, 'utf8')).name === name) return true; }
     catch { /* fail closed on an unrelated directory */ }
   }
-  throw new Error('该非空目录不是 agy-native-bridge 插件目录。');
+  throw new Error('该非空目录未识别为 ' + displayName + ' 的安装目录。');
 }
 
 async function* treeFiles(relative) {
@@ -99,7 +100,8 @@ async function run(args, env) {
   const installed = await requireDedicatedDirectory(directory);
   if (options.uninstall) {
     if (installed && !options.dryRun) await rm(directory, { recursive: true });
-    console.log(options.dryRun ? '预览卸载: ' + directory : installed ? '插件已卸载。' : '未找到已安装插件。');
+    console.log(options.dryRun ? '预览卸载 ' + displayName + ': ' + directory
+      : installed ? displayName + '已卸载。' : '未找到已安装的 ' + displayName + '。');
     return;
   }
 
@@ -108,7 +110,7 @@ async function run(args, env) {
   const selected = files.filter(file => file !== 'package-lock.json' || hasLockfile);
   for (const tree of trees) for await (const file of treeFiles(tree)) selected.push(file);
   if (options.dryRun) {
-    console.log('预览安装: ' + directory);
+    console.log('预览安装 ' + displayName + ': ' + directory);
     for (const file of selected) console.log('  ' + file);
     return;
   }
@@ -133,7 +135,7 @@ async function run(args, env) {
     }
   }
   if (!options.skipNpm) installNpm(directory);
-  console.log('插件已同步到 ' + directory + '。');
+  console.log(displayName + '已同步到 ' + directory + '。');
 }
 
 try { await run(process.argv.slice(2), process.env); }

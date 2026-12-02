@@ -9,7 +9,7 @@ $source = Split-Path -Parent $PSScriptRoot
 $profileDirectory = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $destination = Join-Path $profileDirectory '.gemini/config/plugins/agy-native-bridge'
 
-if (-not $PSCmdlet.ShouldProcess($destination, '安装 agy-native-bridge 插件及 Node 依赖')) { return }
+if (-not $PSCmdlet.ShouldProcess($destination, '安装 AGY指挥中心及 Node 依赖')) { return }
 
 $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 $npm = Get-Command npm
@@ -39,4 +39,4 @@ try {
 } finally {
     Pop-Location
 }
-Write-Output "插件已同步到 $destination。"
+Write-Output "AGY指挥中心已同步到 $destination。"

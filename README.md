@@ -1,6 +1,6 @@
-# agy-native-bridge
+# AGY指挥中心
 
-在 Antigravity 中查看 Windows 本机和 101 Ubuntu 上的原生 Codex 及已配置的 DSH 会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道，每次工具调用结束后释放连接。审批在原窗口处理，模型和思考强度默认沿用原生设置。
+AGY指挥中心（仓库与命令名 `agy-native-bridge`）可在 Antigravity 中查看 Windows 本机和 101 Ubuntu 上的原生 Codex 及已配置的 DSH 会话，读取公开问答、派发任务或新建会话。101 默认通过 SSH 连接 Codex 桌面管道，每次工具调用结束后释放连接。审批在原窗口处理，模型和思考强度默认沿用原生设置。
 
 ## 离线验收
 
@@ -15,10 +15,10 @@ npm test
 
 ## 验收后安装
 
-1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agy-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「原生会话」侧栏。
+1. 在 Windows、macOS 或 Linux 执行 `npx -y github:sunjie19881012/agy-native-bridge`。本地检出也可用 `node bin/install.mjs` 或 PowerShell 7 的 `pwsh -File .\scripts\install.ps1`。默认写入 `~/.gemini/config/plugins/agy-native-bridge`，Antigravity 从 `mcp_config.json` 启动 stdio Server，Sidecar 提供「AGY指挥中心」侧栏。
 2. Windows 本机与 101 均支持免 Hook 自动发现：Windows 直接扫描活动 `\\.\pipe\codex-app-tools-*` 管道与最新 rollout 会话，重载 Antigravity 后即可开箱即用。
 3. **可选（多窗口固定提示）**：若同时开启多个 Codex 桌面窗口并希望按窗口写提示文件，可执行 `pwsh -File .\scripts\install-codex-hook.ps1`（合并用户级 `hooks.json` 并自动备份，用 `-Action Uninstall` 卸载），然后在 Codex 桌面端启用并信任该 Hook 即可写入 `win-codex-pipe.json`（若指向旧管道会自动回退到活动管道）。
-4. 重载 Antigravity 后，可在右侧边栏「原生会话」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
+4. 重载 Antigravity 后，可在右侧边栏「AGY指挥中心」或通过 `bridge_list`、`bridge_status`、`bridge_read` 查看会话。真机派发与中断只使用用户指定的专用测试会话。
 
 Codex 用户级 Hook 的文件路径和信任流程见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks)。
 
@@ -86,7 +86,7 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 ## 按会话自动读取与跟进
 
-所有会话默认关闭「自动读取」。请在要接收结果的 Antigravity 对话中打开侧栏，点指定会话卡片的「自动读取」。明确授权时也可在 `bridge_send` 传 `autoReadOnFinish: true`。侧栏启用时优先绑定当前对话，其次使用最近一次桥接派发的对话，最后使用 Sidecar 环境中的对话 ID。
+已有会话默认关闭自动读取。请在要接收结果的 Antigravity 对话中打开侧栏，点指定会话卡片的「全自动」。明确授权时也可在 `bridge_send` 传 `autoReadOnFinish: true`。侧栏启用时优先绑定当前对话，其次使用最近一次桥接派发的对话，最后使用 Sidecar 环境中的对话 ID。
 
 会话完成、失败或中断后，Sidecar 把该轮脱敏的公开问答（含上下文最多 4,000 字符）送给绑定对话验收。只有启用的会话可能唤醒 Antigravity。终态推送按轮次去重并至少间隔 30 秒。等待审批时只提醒到原窗口处理，每轮一次，不读正文也不增加计数。
 
@@ -108,7 +108,7 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 
 顶栏铃铛右侧的主题按钮支持跟随系统、深色和浅色，默认跟随系统。主题保存在本机侧栏偏好中，重新打开时先使用本地缓存，随后与 Sidecar 同步。
 
-重载 Antigravity 后，在辅助侧栏打开「原生会话」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
+重载 Antigravity 后，在辅助侧栏打开「AGY指挥中心」。侧栏监控刚派发的任务、`workspaces` 中固定的会话、当前活动会话和星标会话。已配置多个目标端时，可通过 Tab 筛选。仅看当前对话时直接展示跨端配对会话。
 
 常规列表隐藏其他对话已绑定的会话，待审批会话仍展示并提醒。在「全部」视图按标题、工作区路径或 `sessionId` 模糊搜索时，可以找到这些绑定会话和超出列表展示上限的会话。每端直接展示 8 条近期会话，可一键绑定、复制引用或展开。其余会话可打开「更多近期会话」查看。
 
@@ -117,8 +117,8 @@ reconcile 只在原生用户消息中查找完全相同的 clientId。历史未�
 历史目录中未打开加载的会话显示为「未加载」，已派发待核对的任务显示为「待确认」。卡片支持：
 - **星标**：收藏置顶并纳入心跳长期盯梢；
 - **隐藏 / 恢复显示**：纯本地软隐藏（保存在 `prefs.json`），点隐藏后可在该端底部的「已隐藏」抽屉随时点「恢复显示」放回；
-- **复制引用**：左键复制引用 JSON，包含 `target`、`sessionId`、`expectedWorkspace`，有当前轮次时附带 `expectedTurnId`。右键复制自然语言提示词开头，粘贴到对话框后可继续补充需求。
-- **读取会话**：按需拉取最近一轮的公开问答，展开后可点「收起内容」。终态卡片的「新回复」在已读或超过 15 分钟后清除。审批始终显示「等待原窗口审批」。侧栏支持标题、列表、引用、代码、表格和 HTTP(S) 链接等 Markdown 内容，原始 HTML 按文字显示。
+- **引用**：左键复制引用 JSON，包含 `target`、`sessionId`、`expectedWorkspace`，有当前轮次时附带 `expectedTurnId`。右键复制自然语言提示词开头，粘贴到对话框后可继续补充需求。
+- **读会话**：按需拉取最近一轮的公开问答，展开后可点「收起内容」。终态卡片的「新回复」在已读或超过 15 分钟后清除。审批始终显示「等待原窗口审批」。侧栏支持标题、列表、引用、代码、表格和 HTTP(S) 链接等 Markdown 内容，原始 HTML 按文字显示。
 
 心跳空闲时每 5 分钟同步，运行或等待审批时每 30 秒同步，窗口或侧栏激活强制 15 秒防抖，同一台主机连续两次不可达后自动退避到 10 分钟。暂停心跳时仍可手动刷新，桌面通知默认关闭。
 

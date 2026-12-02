@@ -2,13 +2,13 @@
   "command": "node",
   "args": ["entry.mjs"],
   "description": "查看本机和 101 的原生会话状态",
-  "display_name": "原生会话",
+  "display_name": "AGY指挥中心",
   "has_web_ui": true,
   "restart_policy": "always",
   "ui_config": {
-    "display_name": "原生会话",
+    "display_name": "AGY指挥中心",
     "views": [
-      { "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "path": "/", "title": "原生会话" }
+      { "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "path": "/", "title": "AGY指挥中心" }
     ]
   }
 }

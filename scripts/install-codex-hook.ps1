@@ -19,7 +19,7 @@ if (-not $HookPath) {
 $CodexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CodexHome)
 $HookPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HookPath)
 $file = Join-Path $CodexHome 'hooks.json'
-if (-not $PSCmdlet.ShouldProcess($file, "$Action agy-native-bridge 管道发现 Hook")) { return }
+if (-not $PSCmdlet.ShouldProcess($file, "$Action AGY指挥中心管道发现 Hook")) { return }
 
 $ownedCommand = '[/\\]codex-pipe-hook\.mjs" --agy-native-bridge-hook$'
 $exists = Test-Path -LiteralPath $file -PathType Leaf

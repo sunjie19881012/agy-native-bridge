@@ -353,9 +353,9 @@ test('Sidecar 声明是 AUX_PANE，HTTP 服务保护运行时、状态和偏好'
   assert.deepEqual(manifest.args, ['entry.mjs']);
   assert.equal(manifest.has_web_ui, true);
   assert.equal(manifest.restart_policy, 'always');
-  assert.equal(manifest.display_name, '原生会话');
-  assert.equal(manifest.ui_config.display_name, '原生会话');
-  assert.equal(manifest.ui_config.views[0].title, '原生会话');
+  assert.equal(manifest.display_name, 'AGY指挥中心');
+  assert.equal(manifest.ui_config.display_name, 'AGY指挥中心');
+  assert.equal(manifest.ui_config.views[0].title, 'AGY指挥中心');
   assert.equal(manifest.ui_config.views[0].entrypoint, 'SIDECAR_UI_ENTRYPOINT_AUX_PANE');
 
   const f = await fixture(t);
@@ -366,8 +366,8 @@ test('Sidecar 声明是 AUX_PANE，HTTP 服务保护运行时、状态和偏好'
   assert.ok(runtime.updatedAt);
   const page = await f.request('GET', '/');
   assert.equal(page.status, 200);
-  assert.match(page.body, /<title>原生会话<\/title>/);
-  assert.match(page.body, /<h1>原生会话<\/h1>/);
+  assert.match(page.body, /<title>AGY指挥中心<\/title>/);
+  assert.match(page.body, /<h1>AGY指挥中心<\/h1>/);
   assert.match(page.body, /prefers-color-scheme: dark/);
   assert.doesNotThrow(() => new Function(page.body.split('<script>')[1].split('</script>')[0]));
   assert.equal((await f.request('GET', '/api/state', undefined, { 'X-Sidecar-Token': 'wrong' })).status, 401);
@@ -1048,7 +1048,11 @@ test('方案 A 图标在插件清单、安装文件、favicon 和顶栏中保持
   const compact = svg => svg.replace(/>\s+</g, '><');
   assert.match(logo, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">[\s\S]+<\/svg>$/);
   assert.match(logo, /id="nbBridgeGrad"[\s\S]+stop-color="#2dd4bf"[\s\S]+stop-color="#60a5fa"/);
-  assert.equal(JSON.parse(read('plugin.json')).logo, 'logo.svg');
+  const plugin = JSON.parse(read('plugin.json'));
+  assert.equal(plugin.logo, 'logo.svg');
+  assert.equal(plugin.name, 'agy-native-bridge');
+  assert.equal(plugin.displayName, 'AGY指挥中心');
+  assert.match(read('src/sidecar/server.mjs'), /ShowBalloonTip\(4500, "AGY指挥中心",/);
   assert.match(read('scripts/install.ps1'), /\$files = @\([^\r\n]+'logo\.svg'/);
   const html = read('src/sidecar/ui.html');
   const favicon = html.match(/rel="icon"[^>]+href="data:image\/svg\+xml,([^"]+)"/);
@@ -1549,7 +1553,7 @@ test('近期会话前 8 条直接展示，余项折叠，紧凑行可绑定、�
   assert.equal(compact().length, 7);
   f.update({ ...snapshot, sampledAt: new Date(2000).toISOString() });
   const card = group().children.find(node => node.tag === 'article');
-  assert.match(card.textContent, /idle-0.*读取会话.*复制引用/);
+  assert.match(card.textContent, /idle-0.*读会话.*引用/);
   const tools = card.children.find(node => node.className === 'actions').children[1];
   tools.children.find(node => node.textContent === '收起').events.click();
   assert.equal(compact().length, 8);
@@ -1868,7 +1872,7 @@ test('搜索到其他对话卡片后，更多面板及其展开状态跨刷新�
   const card = () => f.get('targets').children.find(node => node.tag === 'section').children.find(node => node.tag === 'article');
   const primary = card().children.find(node => node.className === 'actions').children[0];
   const secondary = card().children.find(node => node.className === 'actions').children[1];
-  assert.deepEqual(primary.children.map(node => node.textContent), ['读取会话', '复制引用', '自动读取']);
+  assert.deepEqual(primary.children.map(node => node.textContent), ['读会话', '引用', '全自动']);
   assert.deepEqual(secondary.children.map(node => node.textContent), ['★', '···']);
   assert.equal(secondary.children[0].attributes['aria-pressed'], 'true');
   assert.equal(secondary.children[0].attributes['aria-label'], '取消星标');
@@ -1895,7 +1899,7 @@ test('搜索到其他对话卡片后，更多面板及其展开状态跨刷新�
   assert.equal(panel().hidden, true);
 });
 
-test('读取会话展开现有摘要，切换收起内容时不重新请求', async () => {
+test('「读会话」展开现有摘要，切换收起内容时不重新请求', async () => {
   const row = panelRow('win-codex', 'fixture-summary', 'active');
   const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) },
     prefs: { sessions: { [row.target + ':' + row.sessionId]: { pairedConversationId: 'fixture_chat' } } } };
@@ -1904,20 +1908,20 @@ test('读取会话展开现有摘要，切换收起内容时不重新请求', as
   });
   const card = () => f.get('targets').children[0].children.find(node => node.tag === 'article');
   const toggle = () => card().children.find(node => node.className === 'actions').children[0].children[0];
-  assert.equal(toggle().textContent, '读取会话');
+  assert.equal(toggle().textContent, '读会话');
   assert.equal(toggle().attributes['aria-pressed'], 'false');
   await toggle().events.click();
   assert.equal(toggle().textContent, '收起内容');
   assert.equal(toggle().attributes['aria-pressed'], 'true');
   assert.match(card().textContent, /Mock summary/);
   await toggle().events.click();
-  assert.equal(toggle().textContent, '读取会话');
+  assert.equal(toggle().textContent, '读会话');
   assert.doesNotMatch(card().textContent, /Mock summary/);
   assert.deepEqual(f.requests.map(([route]) => route),
     ['/api/state', '/api/summary?target=win-codex&sessionId=fixture-summary', '/api/state']);
 });
 
-test('复制引用左键复制 JSON，右键禁止菜单并复制可续写提示词', async () => {
+test('「引用」左键复制 JSON，右键禁止菜单并复制可续写提示词', async () => {
   const row = { ...panelRow('win-codex', 'fixture-reference', 'active'),
     title: ' \x00Draft\nreview\x7f ', workspacePath: '\t/mock/a\tb\r ', activeTurnId: 'fixture-turn' };
   const snapshot = { maxAutoReads: 5, targets: { [row.target]: panelTarget([row]) },
@@ -1926,6 +1930,7 @@ test('复制引用左键复制 JSON，右键禁止菜单并复制可续写提示
   const f = await panelFixture(snapshot, 'fixture_chat', { clipboard: { writeText: async text => writes.push(text) } });
   const copy = () => f.get('targets').children[0].children.find(node => node.tag === 'article')
     .children.find(node => node.className === 'actions').children[0].children[1];
+  assert.equal(copy().textContent, '引用');
   assert.equal(copy().title, '左键复制引用 JSON；右键复制可续写提示词');
   await copy().events.click();
   assert.deepEqual(JSON.parse(writes.at(-1)), { target: row.target, sessionId: row.sessionId,
@@ -2286,6 +2291,8 @@ test('自动读取控件只在开启后显示轮数，直接提交编辑值和�
   const change = async edit => { edits.push(edit); return edit.autoReadLimit !== 21; };
   const off = controls({}, change);
   assert.deepEqual(off.children.map(child => child.tag), ['button']);
+  assert.equal(off.children[0].text, '全自动');
+  assert.equal(off.children[0].attributes['aria-label'], '全自动');
   assert.equal(off.children[0].attributes['aria-pressed'], 'false');
   off.children[0].events.click();
   assert.deepEqual(edits[0], { autoRead: true, conversationId: 'local_chat', projectId: 'local_project' });

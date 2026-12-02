@@ -1,6 +1,6 @@
-# agy-native-bridge 工程规格书（Codex 施工基准）
+# AGY指挥中心工程规格书（Codex 施工基准）
 
-> 本文档是 `agy-native-bridge` 的权威工程规格书，面向执行开发的本机 Codex（P1 → P5 分阶段实现）。所有协议细节、路径、工具契约、安全护栏和纪律均已核实并写明，请先通读后再动手编码。
+> 本文档是 AGY指挥中心的工程规格书，仓库名为 `agy-native-bridge`，面向执行开发的本机 Codex（P1 → P5 分阶段实现）。所有协议细节、路径、工具契约、安全护栏和纪律均已核实并写明，请先通读后再动手编码。
 
 ---
 
@@ -24,7 +24,8 @@
 | P1 首批接入范围 | **双端 Codex**：Windows 本机 Codex + 101 Ubuntu Codex（DSH 留到 P3） |
 | Windows 本机管道发现 | **完全独立、零依赖旧协作台服务**的极简 Hook |
 | 心跳默认节奏 | • 有 `active` 或 `waiting_approval` 任务：**30 秒**<br>• 全空闲：**5 分钟**<br>• 窗口 / 侧边栏激活：**15 秒防抖刷新**<br>• 连续探测离线退避：**10 分钟**<br>• 动作后（派活/中断/新建）：**即时 + 第 5 秒 + 第 15 秒补探** |
-| 项目与插件命名 | `agy-native-bridge` |
+| 插件展示名 | AGY指挥中心 |
+| 仓库与插件标识 | `agy-native-bridge` |
 | 源码目录 | `<workspace>/projects/agy-native-bridge/` |
 | 插件安装目录 | `%USERPROFILE%\.gemini\config\plugins\agy-native-bridge\` |
 | 本地状态目录 | `%USERPROFILE%\.gemini\config\agy-native-bridge\` |
@@ -237,7 +238,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
 - **交付范围**：`sidecars/native_bridge/`、`src/sidecar/`（四级心跳调度器、三类会话+星标单 SSH 批量扫描、自适应 30s/5m/10m 调频、15s 防抖激活刷新、`sidecar-runtime.json`、AUX_PANE 看板 + 额度圆环 + 模糊搜索 + 星标/软隐藏 + 最近一轮摘要、桌面通知、60s 防手抖重投）、`src/hooks/agy-session-start.mjs`、`hooks.json`、`scripts/doctor.ps1`、完整心跳/UI 状态机单测（67 项全过、`doctor.ps1` 4/4 全过）。
 
 ### 阶段 3（P3）：微信提醒、DSH、新建会话、多机配置与 Markdown
-- **交付范围**：`scripts/101-turn-watcher.mjs`、`src/adapters/dsh.mjs`、四端 `bridge_create`、`configs/config.example.json` 和 `docs/MULTI-MACHINE.md`。侧栏「最近一轮」用 DOM 渲染 Markdown，原始 HTML 按文字显示，仅 HTTP(S) 链接可点击，MCP 公开问答结构保持一致。
+- **交付范围**：`scripts/101-turn-watcher.mjs`、`src/adapters/dsh.mjs`、四端 `bridge_create`、`configs/config.example.json` 和 `docs/MULTI-MACHINE.md`。侧栏「读会话」用 DOM 渲染 Markdown，原始 HTML 按文字显示，仅 HTTP(S) 链接可点击，MCP 公开问答结构保持一致。
 - **离线验收**：覆盖守望状态跃迁、超时、密钥脱敏与启动失败降级，DSH 认证、四端新建、未配置静默、写入回执不明和 Markdown 的常见语法及 XSS 防护。
 - **按会话自动读取**：已有会话默认关闭，MCP `bridge_create` 新建并绑定的会话默认开启，支持显式关闭。侧栏开启时依次使用当前 Antigravity 对话 ID、最近派发记录、Sidecar 环境变量。缺少有效对话时返回 400。绑定只用于对应会话，未隐藏的启用会话纳入心跳监控。会话跃迁到完成、失败或中断后，Sidecar 按轮次读取脱敏的公开问答，构建不超过 4,000 字符的消息，并异步调用宿主 `agentapi send-message`（30 秒超时）。消息包含目标、会话 ID、标题、预期工作区、轮次 ID 和计数。Antigravity 按已获授权的原任务验收，遇到完成、审批或需用户决策时停止派发。
 - **去重和上限**：终态推送按 `turnId` 去重，间隔不少于 30 秒。等待审批时每轮只推送一次提醒，正文读取和轮次计数均跳过。上限取会话 `prefs.sessions[key].autoReadLimit`，其次取 `config.sidecar.maxAutoReads`，默认 5，范围 1 到 20。控件只在开启后出现。最后一轮提示停止派发并将开关关闭、落盘。手动重新开启时归零，保留已推送轮次记录。原生读取或宿主调用失败在卡片显示简要错误，心跳继续运行。
@@ -263,7 +264,7 @@ MCP 协议遵循 stdio JSON-RPC（兼容 `2024-11-05` / `2025-03-26` / `2025-11-
   1. **插件与侧栏图标（`logo.svg`）**：由 Antigravity 设计简洁高辨识度的矢量品牌图标 `logo.svg`，接入 `plugin.json`（`"logo": "logo.svg"`）、同步更新 `scripts/install.ps1` 安装文件清单，并在侧边栏标题／页面 favicon 中统一复用；
   2. **现代 IDE 视觉令牌**：重构亮/暗双主题中性表面层级、细腻描边、圆角与低饱和语义色，统一字体、字号、字重与间距节奏；
   3. **紧凑顶栏与单行筛选**：精简标题与同步状态指示，紧凑呈现 5h/7d 额度胶囊，将刷新/暂停/通知收拢为轻量化图标/紧凑按钮，搜索框与「仅看当前对话」并入高密度筛选条；
-  4. **卡片信息分层与低频收纳**：主排左侧提供最近一轮、复制引用和自动读取，开启自动读取后显示 38px 轮数输入框。右侧放星标和「···」，更多面板收纳标签、配对和隐藏操作，刷新后保留展开状态。状态点、两行标题、单行工作区和配对芯片保持信息层次，终态保留新回复提示；
+  4. **卡片信息分层与低频收纳**：主排左侧提供「读会话」「引用」和「全自动」，开启自动读取后显示 38px 轮数输入框。右侧放星标和「···」，更多面板收纳标签、配对和隐藏操作，刷新后保留展开状态。状态点、两行标题、单行工作区和配对芯片保持信息层次，终态保留新回复提示。
   5. **摘要阅读与窄屏适配**：打磨 Markdown 摘要内的代码块、表格、引用与角色分隔样式；保障 260px 窄侧栏不溢出、键盘导航与 ARIA 语义完整。
 - **当前对话聚焦**：同一 Antigravity 对话可跨端关联多个会话。有未隐藏关联时默认只显示这些会话和所属分组，用户手动选择按对话保留到侧栏重新加载。聚焦视图若有其他未隐藏待审批会话，工具栏下方显示查看全部入口。SessionStart 有多条关联时提示总数和最近关联会话，保留默认分工。
 - **离线与真机验收**：保留全部既有 Sidecar API、状态机、配对筛选、自动读取与防 XSS 断言，补充图标、聚焦、更多面板和 SessionStart 一对多测试。真机在 Antigravity 亮／暗主题与窄／宽侧栏下目视验收。
